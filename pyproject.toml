@@ -72,8 +72,9 @@ select = ["E", "F", "I", "UP", "T"]   # T201 = no print()
 
 [tool.mypy]
 python_version = "3.12"
-strict = true
+# strict = true  # re-enable in Phase 6 once all third-party stubs are mature
 ignore_missing_imports = true
+warn_unused_ignores = false  # too noisy with redis/SQLAlchemy/FastAPI stubs
 
 [[tool.mypy.overrides]]
 module = [

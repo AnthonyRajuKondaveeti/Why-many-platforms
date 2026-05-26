@@ -111,7 +111,7 @@ async def encrypt_token(plaintext: str, secret_provider: SecretProvider) -> byte
 
     # AESGCM.encrypt() appends the 16-byte GCM tag to the ciphertext automatically.
     ciphertext_and_tag = aesgcm.encrypt(nonce, plaintext.encode("utf-8"), None)
-    return nonce + ciphertext_and_tag
+    return bytes(nonce + ciphertext_and_tag)
 
 
 async def decrypt_token(ciphertext_bytes: bytes, secret_provider: SecretProvider) -> str:
@@ -147,7 +147,7 @@ async def decrypt_token(ciphertext_bytes: bytes, secret_provider: SecretProvider
         aesgcm = AESGCM(key)
         # decrypt() raises cryptography.exceptions.InvalidTag on tamper or wrong key.
         plaintext_bytes = aesgcm.decrypt(nonce, ciphertext_and_tag, None)
-        return plaintext_bytes.decode("utf-8")
+        return str(plaintext_bytes.decode("utf-8"))
     except Exception:
         # Deliberate broad catch: InvalidTag, UnicodeDecodeError, ValueError, etc.
         # All are mapped to the same generic TokenDecryptionError — no oracle.
