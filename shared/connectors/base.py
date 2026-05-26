@@ -25,9 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, TypeVar, runtime_checkable
-
-from typing import TypedDict
+from typing import Protocol, TypedDict, TypeVar, runtime_checkable
 
 T = TypeVar("T")
 

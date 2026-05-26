@@ -33,7 +33,6 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-import redis.asyncio
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine
