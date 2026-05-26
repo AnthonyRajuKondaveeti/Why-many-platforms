@@ -25,14 +25,14 @@ import hashlib
 import logging
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.auth.middleware import JWTClaims, get_authed_session, get_current_claims
+from shared.auth.middleware import JWTClaims, get_authed_session
 from shared.auth.rbac import Permission, require_permission
 from shared.config.secrets import get_secret_provider
 from shared.connectors.instagram import InstagramConnector
@@ -75,7 +75,10 @@ async def initiate_connect(
 ) -> ConnectResponse:
     """Start OAuth connect flow — returns JSON {auth_url} for popup."""
     if platform != "instagram":
-        raise HTTPException(status_code=400, detail=f"Platform {platform!r} not supported in Phase 1")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Platform {platform!r} not supported in Phase 1",
+        )
 
     settings = request.app.state.settings
 
@@ -186,7 +189,7 @@ async def delete_account(
                     "platform": platform,
                     "platform_user_id": platform_user_id,
                     "disconnected_by": str(claims.user_id),
-                    "disconnected_at": datetime.now(timezone.utc).isoformat(),
+                    "disconnected_at": datetime.now(UTC).isoformat(),
                 },
             ),
             partition_key=str(claims.org_id),

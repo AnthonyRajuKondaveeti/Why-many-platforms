@@ -22,8 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import fakeredis.aioredis
 import pytest
@@ -189,7 +188,6 @@ async def test_dead_letter_after_max_retries():
     assert len(entries) == 1
     msg_id, fields = entries[0]
 
-    call_count = 0
 
     async def failing_handler(e: PycoreEvent) -> None:
         raise RuntimeError("Simulated handler failure")
@@ -213,7 +211,7 @@ async def test_dead_letter_after_max_retries():
     assert len(dlq_entries) == 1, "DLQ must contain the failed message after exceeding max_retries"
 
     dlq_fields = dlq_entries[0][1]
-    assert b"dlq_reason" in dlq_fields or "dlq_reason".encode() in dlq_fields
+    assert b"dlq_reason" in dlq_fields or b"dlq_reason" in dlq_fields
     reason_key = b"dlq_reason" if b"dlq_reason" in dlq_fields else "dlq_reason"
     dlq_reason = dlq_fields[reason_key]
     if isinstance(dlq_reason, bytes):

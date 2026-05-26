@@ -19,13 +19,12 @@ import os
 import pytest
 
 from shared.security.token_encryption import (
-    TokenDecryptionError,
     _KEY_BYTES,
     _NONCE_BYTES,
+    TokenDecryptionError,
     decrypt_token,
     encrypt_token,
 )
-
 
 # ── Test secret provider ───────────────────────────────────────────────────────
 
@@ -184,7 +183,7 @@ class TestTamperDetection:
 
 class TestWrongKey:
     async def test_wrong_key_raises(self, provider, wrong_key_provider):
-        """Decrypting with a different key raises TokenDecryptionError (wrong key = GCM tag failure)."""
+        """Decrypting with a different key raises TokenDecryptionError (wrong key = GCM tag)."""
         blob = await encrypt_token("secret_access_token", provider)
 
         with pytest.raises(TokenDecryptionError):

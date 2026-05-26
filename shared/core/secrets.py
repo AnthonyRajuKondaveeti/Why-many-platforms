@@ -2,7 +2,6 @@
 
 import json
 import time
-from functools import lru_cache
 from typing import Any
 
 import boto3

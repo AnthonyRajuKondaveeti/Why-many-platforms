@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import redis.asyncio as aioredis
@@ -149,7 +149,7 @@ async def _refresh_org(
     """Refresh all expiring accounts for a single org."""
     from services.social_api.models.account_model import ConnectedAccount  # noqa: PLC0415
 
-    cutoff = datetime.now(timezone.utc) + timedelta(hours=_REFRESH_WINDOW_HOURS)
+    cutoff = datetime.now(UTC) + timedelta(hours=_REFRESH_WINDOW_HOURS)
 
     async with get_async_session() as session:
         await set_rls_context(session, org_id)
@@ -186,7 +186,9 @@ async def _refresh_account(
 ) -> None:
     """Refresh a single account's token with distributed locking."""
     account_id: UUID = account.id
-    platform: str = account.platform.value if hasattr(account.platform, "value") else account.platform
+    platform: str = (
+        account.platform.value if hasattr(account.platform, "value") else account.platform
+    )
 
     # Acquire Redis lock — NX EX prevents double-refresh in concurrent workers
     lock_key = _lock_key(account_id)
@@ -252,7 +254,9 @@ async def _do_refresh(
         )
         result = await connector.refresh_token(current_pair)
     else:
-        logger.warning("token_refresh: no connector for platform=%s account_id=%s", platform, account_id)
+        logger.warning(
+            "token_refresh: no connector for platform=%s account_id=%s", platform, account_id
+        )
         return
 
     if not result.success:
@@ -347,7 +351,7 @@ async def _deactivate_account(
                 payload={
                     "account_id": str(account_id),
                     "reason": reason,
-                    "deactivated_at": datetime.now(timezone.utc).isoformat(),
+                    "deactivated_at": datetime.now(UTC).isoformat(),
                 },
             ),
             partition_key=str(org_id),

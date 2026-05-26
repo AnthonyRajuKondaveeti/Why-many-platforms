@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import Protocol, TypeVar, runtime_checkable
 
 T = TypeVar("T")
 
@@ -33,7 +33,7 @@ T = TypeVar("T")
 # ── ConnectorResult[T] ─────────────────────────────────────────────────────────
 
 @dataclass
-class ConnectorResult(Generic[T]):
+class ConnectorResult[T]:
     """Typed result envelope returned by every connector method.
 
     Callers MUST check ``result.success`` before accessing ``result.data``.
@@ -64,7 +64,7 @@ class ConnectorResult(Generic[T]):
         data: T,
         *,
         rate_limit_remaining: int | None = None,
-    ) -> "ConnectorResult[T]":
+    ) -> ConnectorResult[T]:
         """Construct a successful result with the given payload."""
         return cls(success=True, data=data, rate_limit_remaining=rate_limit_remaining)
 
@@ -76,7 +76,7 @@ class ConnectorResult(Generic[T]):
         *,
         retry_after: int | None = None,
         rate_limit_remaining: int | None = None,
-    ) -> "ConnectorResult[T]":
+    ) -> ConnectorResult[T]:
         """Construct a failure result.
 
         Args:

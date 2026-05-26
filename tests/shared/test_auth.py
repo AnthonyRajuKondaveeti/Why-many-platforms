@@ -44,18 +44,18 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated
 from unittest.mock import AsyncMock, patch
 
 import jwt as pyjwt
 import pytest
 from fastapi import Depends, FastAPI
-from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
 from shared.auth.middleware import (
     JWTClaims,
+    get_authed_session,
     get_current_claims,
     get_secret_provider_dep,
 )
@@ -197,7 +197,7 @@ async def test_provider_caches_result_within_ttl(monkeypatch):
         return original_get(key, default)
 
     # First call → fetches
-    r1 = await provider.get("CACHED_KEY")
+    await provider.get("CACHED_KEY")
     # Second call → should use cache (EnvProvider reads os.environ on each call,
     # but we can test the _CacheEntry TTL logic directly)
     entry = _CacheEntry("cached-value")
@@ -206,7 +206,6 @@ async def test_provider_caches_result_within_ttl(monkeypatch):
 
 async def test_provider_refreshes_after_ttl_expiry():
     """A CacheEntry that has been around > TTL must report stale."""
-    import time
 
     entry = _CacheEntry("old-value")
     # Manually expire by backdating the fetched_at time
@@ -239,7 +238,7 @@ async def test_valid_jwt_returns_correct_claims(
     assert claims.org_id == test_org_id
     assert claims.user_id == test_user_id
     assert claims.role == Role.ADMIN
-    assert claims.exp > datetime.now(tz=timezone.utc)
+    assert claims.exp > datetime.now(tz=UTC)
 
 
 async def test_expired_jwt_raises_401(
@@ -257,14 +256,10 @@ async def test_jwt_missing_org_id_raises_401(
 ):
     """A JWT missing the org_id claim must return HTTP 401."""
     # Build a JWT manually without org_id
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    import jwt as pyjwt
-    from datetime import timedelta
 
     # Use the test keypair via mock_secret_provider fixture's public key
     # We need the private key — get it from rsa_test_keypair via mock_secret_provider
-    # Instead, build a token with a missing claim using the existing make_jwt with extra manipulation
+    # Instead, build a token with a missing claim using the existing make_jwt with manipulation
     # We'll use a different approach: sign with a key whose public part the mock provider has
 
     # Actually, we can't easily get the private key from mock_secret_provider.
@@ -330,7 +325,7 @@ async def test_jwt_bad_signature_raises_401(
     ).decode()
 
     from datetime import timedelta
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     bad_token = pyjwt.encode(
         {
             "org_id": str(test_org_id),
@@ -454,7 +449,6 @@ async def test_jwt_token_never_appears_in_logs(
     make_jwt, test_org_id, test_user_id, caplog
 ):
     """The raw JWT token string must not appear in any log record."""
-    from shared.config.secrets import EnvProvider
 
     token = make_jwt(org_id=test_org_id, user_id=test_user_id, role="admin")
 
@@ -463,7 +457,6 @@ async def test_jwt_token_never_appears_in_logs(
     # capture logs at the module level.
     with caplog.at_level(logging.DEBUG, logger="shared.auth.middleware"):
         # Mock provider returns the correct key
-        from tests.conftest import _MockProvider  # not available; use closure instead
         pass
 
     # Instead, verify the token does not appear in any caplog record that

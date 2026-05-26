@@ -13,23 +13,18 @@ Coverage:
 
 from __future__ import annotations
 
-import base64
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
-from typing import Any
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from httpx import AsyncClient, ASGITransport
+from httpx import ASGITransport, AsyncClient
 
 from shared.auth.middleware import get_current_claims, get_secret_provider_dep
 from shared.auth.rbac import Role
-from shared.config.secrets import SecretNotFoundError
-
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -40,7 +35,7 @@ def _make_claims(role: Role, org_id: uuid.UUID | None = None, user_id: uuid.UUID
         org_id=org_id or uuid.uuid4(),
         user_id=user_id or uuid.uuid4(),
         role=role,
-        exp=datetime(2099, 1, 1, tzinfo=timezone.utc),
+        exp=datetime(2099, 1, 1, tzinfo=UTC),
     )
 
 
@@ -56,7 +51,6 @@ def app_with_mocks(mock_secret_provider):
     """Build a minimal FastAPI app with accounts_router mounted, mocked dependencies."""
     from services.social_api.routers.accounts_router import router as accounts_router
     from services.social_api.routers.oauth_router import router as oauth_router
-    from shared.auth.middleware import get_current_claims, get_secret_provider_dep
 
     test_app = FastAPI()
     test_app.include_router(accounts_router, prefix="/api/v1")
@@ -394,9 +388,10 @@ class TestRLSCrossTenantIsolation:
 
     async def test_cross_tenant_account_not_visible(self, db_session, make_org_id):
         """An account belonging to org_b is not visible when RLS is set to org_a."""
+        from sqlalchemy import select
+
         from services.social_api.models.account_model import ConnectedAccount
         from shared.db.rls import set_rls_context
-        from sqlalchemy import select
 
         org_a = make_org_id("rls-org-a")
         org_b = make_org_id("rls-org-b")
@@ -432,9 +427,10 @@ class TestRLSCrossTenantIsolation:
 
     async def test_own_account_is_visible(self, db_session, make_org_id):
         """An account owned by org_a is visible when RLS is set to org_a."""
+        from sqlalchemy import select
+
         from services.social_api.models.account_model import ConnectedAccount
         from shared.db.rls import set_rls_context
-        from sqlalchemy import select
 
         org_a = make_org_id("rls-own-org")
         user_id = uuid.uuid4()
@@ -482,7 +478,11 @@ class TestTokenEncryptionIntegration:
 
     async def test_tampered_token_raises_decryption_error(self, mock_secret_provider):
         """A tampered BYTEA blob (as would be read from a compromised DB) raises TokenDecryptionError."""
-        from shared.security.token_encryption import TokenDecryptionError, decrypt_token, encrypt_token
+        from shared.security.token_encryption import (
+            TokenDecryptionError,
+            decrypt_token,
+            encrypt_token,
+        )
 
         access_token = "real_access_token_value"
         encrypted = bytearray(await encrypt_token(access_token, mock_secret_provider))

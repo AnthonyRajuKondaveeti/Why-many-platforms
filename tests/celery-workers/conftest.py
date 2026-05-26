@@ -30,7 +30,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 # ── Celery app fixture ────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="session")

@@ -25,17 +25,17 @@ Both responses use identical timing to prevent role-inference oracles.
 from __future__ import annotations
 
 import enum
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING
 
 from fastapi import Depends, HTTPException
 
 if TYPE_CHECKING:
-    from shared.auth.middleware import JWTClaims
+    pass
 
 
 # ── Role ──────────────────────────────────────────────────────────────────────
 
-class Role(str, enum.Enum):
+class Role(enum.StrEnum):
     """User roles within a tenant organisation.
 
     Stored as a lowercase string in the JWT ``role`` claim so the token
@@ -50,7 +50,7 @@ class Role(str, enum.Enum):
 
 # ── Permissions ───────────────────────────────────────────────────────────────
 
-class Permission(str, enum.Enum):
+class Permission(enum.StrEnum):
     """Granular API permissions.
 
     Each permission maps to one or more API endpoints. Routes declare their

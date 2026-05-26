@@ -15,11 +15,18 @@ token-refresh worker queries WHERE expires_at < NOW() + INTERVAL '5 minutes'
 to proactively rotate tokens before API calls start failing.
 """
 
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.social_api.models.inbox_model import InboxMessage
+    from services.social_api.models.post_model import Post
 
 import sqlalchemy as sa
-from sqlalchemy import ForeignKey, Text
+from sqlalchemy import Text
 from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -91,10 +98,10 @@ class ConnectedAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    posts: Mapped[list["Post"]] = relationship(  # type: ignore[name-defined]
+    posts: Mapped[list[Post]] = relationship(  # type: ignore[name-defined]
         back_populates="connected_account",
     )
-    inbox_messages: Mapped[list["InboxMessage"]] = relationship(  # type: ignore[name-defined]
+    inbox_messages: Mapped[list[InboxMessage]] = relationship(  # type: ignore[name-defined]
         back_populates="connected_account",
     )
 

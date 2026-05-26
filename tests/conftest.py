@@ -39,9 +39,9 @@ Environment variables
 import asyncio
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import AsyncGenerator
 
 import asyncpg
 import pytest
@@ -52,7 +52,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncSession,
-    async_sessionmaker,
     create_async_engine,
 )
 
@@ -155,7 +154,9 @@ async def db_connection(db_engine) -> AsyncGenerator[AsyncConnection, None]:
     Example::
 
         async def test_something(db_connection):
-            await db_connection.execute(text("SET LOCAL app.current_org_id = :id"), {"id": str(org_id)})
+            await db_connection.execute(
+                text("SET LOCAL app.current_org_id = :id"), {"id": str(org_id)}
+            )
             result = await db_connection.execute(text("SELECT ..."))
             ...
     """
@@ -294,7 +295,7 @@ def make_jwt(rsa_test_keypair):
         exp_offset_seconds: int = 3600,
         extra_claims: dict | None = None,
     ) -> str:
-        now = datetime.now(tz=timezone.utc)
+        now = datetime.now(tz=UTC)
         payload: dict = {
             "org_id": str(org_id),
             "user_id": str(user_id),
@@ -330,6 +331,7 @@ def mock_secret_provider(rsa_test_keypair):
         claims = await get_current_claims(token=valid_jwt, secret_provider=mock_secret_provider)
     """
     import base64
+
     from shared.config.secrets import SecretNotFoundError
 
     _, public_pem = rsa_test_keypair

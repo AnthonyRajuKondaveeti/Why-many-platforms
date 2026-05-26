@@ -7,8 +7,8 @@ The engine is module-level so it can be accessed by tests that need
 to bind connections directly (e.g. for savepoint-based test isolation).
 """
 
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,

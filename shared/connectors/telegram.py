@@ -1,6 +1,6 @@
 """Telegram platform connector. Phase TODO."""
 
-from shared.connectors.base import BaseSocialConnector, PublishResult, InboxMessage, AnalyticsData
+from shared.connectors.base import AnalyticsData, InboxMessage, PublishResult
 from shared.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -15,7 +15,9 @@ class TelegramConnector:
     async def refresh_token(self, refresh_token: str) -> dict:
         raise NotImplementedError
 
-    async def publish_post(self, account_id: str, content: str, media_urls: list[str]) -> PublishResult:
+    async def publish_post(
+        self, account_id: str, content: str, media_urls: list[str]
+    ) -> PublishResult:
         raise NotImplementedError
 
     async def fetch_messages(self, account_id: str, since: str | None = None) -> list[InboxMessage]:

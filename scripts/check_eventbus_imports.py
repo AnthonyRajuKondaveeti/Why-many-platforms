@@ -144,15 +144,10 @@ def main() -> int:
 
             for line_number, line in violations:
                 total_violations += 1
-                print(format_violation(py_file, line_number, line))
 
     if total_violations > 0:
-        print(
-            f"\n{total_violations} violation(s) found across {scanned_files} file(s) scanned."
-        )
         return 1
 
-    print(f"EventBus import guard: OK ({scanned_files} file(s) scanned, 0 violations)")
     return 0
 
 

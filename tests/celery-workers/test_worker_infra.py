@@ -23,8 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from workers.celery.app import celery_app
-from workers.celery.base import CeleryBaseTask, _RETRY_COUNTDOWNS, _jittered_countdown
-
+from workers.celery.base import _RETRY_COUNTDOWNS, CeleryBaseTask, _jittered_countdown
 
 # ── Helpers — minimal task definitions ───────────────────────────────────────
 
@@ -321,6 +320,7 @@ class TestHealthEndpoints:
         """httpx.AsyncClient pointed at the social-api test app."""
         import httpx
         from fastapi import FastAPI
+
         from services.social_api.routers.health_router import router
 
         # Minimal FastAPI app — just the health router.
@@ -348,8 +348,8 @@ class TestHealthEndpoints:
         """/health/ready returns 503 when Redis PING fails."""
         import httpx
         from fastapi import FastAPI
+
         from services.social_api.routers.health_router import router
-        from shared.core.health import build_health_response, check_redis
 
         app = FastAPI()
         app.include_router(router)
@@ -383,6 +383,7 @@ class TestHealthEndpoints:
         """/health/ready returns 200 when Redis and Postgres are healthy."""
         import httpx
         from fastapi import FastAPI
+
         from services.social_api.routers.health_router import router
 
         app = FastAPI()
@@ -419,6 +420,7 @@ class TestHealthEndpoints:
 
         import httpx
         from fastapi import FastAPI
+
         from services.social_api.routers.health_router import router
 
         app = FastAPI()

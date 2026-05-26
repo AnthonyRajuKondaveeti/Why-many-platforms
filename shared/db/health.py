@@ -1,8 +1,9 @@
 """Async DB health check. Phase 0."""
 
 from sqlalchemy import text
-from shared.db.session import get_async_session
+
 from shared.core.logging import get_logger
+from shared.db.session import get_async_session
 
 logger = get_logger(__name__)
 

@@ -1,11 +1,11 @@
 """FastAPI dependency providers for social-api."""
 
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from shared.core.logging import get_logger
-from shared.db.session import get_async_session
 from shared.db.rls import set_rls_context
+from shared.db.session import get_async_session
 
 logger = get_logger(__name__)
 bearer = HTTPBearer()

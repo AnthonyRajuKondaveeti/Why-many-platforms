@@ -31,12 +31,10 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Annotated
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from shared.config.secrets import get_secret_provider
@@ -145,7 +143,9 @@ async def instagram_oauth_callback(
         org_id = uuid.UUID(org_id_str)
     except (ValueError, AttributeError) as exc:
         logger.error("instagram callback: malformed state payload: %s", type(exc).__name__)
-        return HTMLResponse(_popup_error("Invalid session state. Please try again."), status_code=200)
+        return HTMLResponse(
+            _popup_error("Invalid session state. Please try again."), status_code=200
+        )
 
     # Step 4 — Exchange code for tokens
     secret_provider = get_secret_provider()
@@ -226,7 +226,9 @@ async def instagram_oauth_callback(
             "instagram callback: db upsert failed org_id=%s error=%s",
             org_id, type(exc).__name__,
         )
-        return HTMLResponse(_popup_error("Failed to save account. Please try again."), status_code=200)
+        return HTMLResponse(
+            _popup_error("Failed to save account. Please try again."), status_code=200
+        )
 
     # Step 7 — Publish account connected event
     try:
@@ -240,7 +242,7 @@ async def instagram_oauth_callback(
                     "platform": "instagram",
                     "platform_user_id": token_pair.platform_user_id,
                     "connected_by": user_id_str,
-                    "connected_at": datetime.now(timezone.utc).isoformat(),
+                    "connected_at": datetime.now(UTC).isoformat(),
                 },
             ),
             partition_key=str(org_id),

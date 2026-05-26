@@ -39,7 +39,6 @@ import importlib
 import logging
 import os
 import random
-from typing import Optional, Sequence
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -87,7 +86,7 @@ class SmartSamplingProcessor:
     def on_start(
         self,
         span: Span,
-        parent_context: Optional[otel_context.Context] = None,
+        parent_context: otel_context.Context | None = None,
     ) -> None:
         pass
 
@@ -167,7 +166,7 @@ def _auto_instrument() -> None:
 def configure_tracing(
     service_name: str,
     *,
-    otlp_endpoint: Optional[str] = None,
+    otlp_endpoint: str | None = None,
     base_sample_rate: float = 0.10,
     latency_threshold_s: float = 1.0,
 ) -> None:
@@ -256,7 +255,7 @@ class TraceIdMiddleware:
             await self._app(scope, receive, send)  # type: ignore[misc]
             return
 
-        trace_id_header: Optional[bytes] = None
+        trace_id_header: bytes | None = None
         span = trace.get_current_span()
         ctx = span.get_span_context()
         if ctx.is_valid:

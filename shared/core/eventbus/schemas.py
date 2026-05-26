@@ -8,7 +8,7 @@ acceptable at DEBUG level, and only in development/staging environments where
 log scrubbing is not required.
 """
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -25,7 +25,7 @@ class PycoreEvent(BaseModel):
     event_type: str
     org_id: str
     trace_id: str = ""
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     payload: dict = Field(default_factory=dict)
 
 

@@ -15,7 +15,15 @@ Relationships:
   - lead: the Lead record extracted from this message (0-1 per message)
 """
 
+from __future__ import annotations
+
 import uuid
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.social_api.models.account_model import ConnectedAccount
+    from services.social_api.models.ai_suggestion_model import AiSuggestion
+    from services.social_api.models.lead_model import Lead
 
 import sqlalchemy as sa
 from sqlalchemy import ForeignKey, Text
@@ -101,13 +109,13 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    connected_account: Mapped["ConnectedAccount"] = relationship(  # type: ignore[name-defined]
+    connected_account: Mapped[ConnectedAccount] = relationship(  # type: ignore[name-defined]
         back_populates="inbox_messages",
     )
-    ai_suggestions: Mapped[list["AiSuggestion"]] = relationship(  # type: ignore[name-defined]
+    ai_suggestions: Mapped[list[AiSuggestion]] = relationship(  # type: ignore[name-defined]
         back_populates="message",
     )
-    lead: Mapped["Lead | None"] = relationship(  # type: ignore[name-defined]
+    lead: Mapped[Lead | None] = relationship(  # type: ignore[name-defined]
         back_populates="source_message",
         uselist=False,
     )

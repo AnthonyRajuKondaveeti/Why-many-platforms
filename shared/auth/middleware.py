@@ -35,21 +35,22 @@ Optional JWT claims (parsed if present)
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Annotated, AsyncGenerator
+from datetime import UTC, datetime
+from typing import Annotated
 from uuid import UUID
 
 import jwt
 import jwt.exceptions
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.auth.rbac import Role
 from shared.config.secrets import SecretProvider, get_secret_provider
 from shared.db.rls import set_rls_context
 from shared.db.session import get_async_session
-from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +164,7 @@ async def get_current_claims(
             org_id=UUID(payload["org_id"]),
             user_id=UUID(payload["user_id"]),
             role=Role(payload["role"]),
-            exp=datetime.fromtimestamp(payload["exp"], tz=timezone.utc),
+            exp=datetime.fromtimestamp(payload["exp"], tz=UTC),
         )
     except (ValueError, KeyError) as exc:
         # UUID parse failure, unknown role value, or missing key.

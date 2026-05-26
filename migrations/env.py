@@ -44,10 +44,10 @@ if config.config_file_name is not None:
 
 # ── Model imports (MUST precede target_metadata reference) ───────────────────
 # Import shared base first, then all models so their tables are registered.
-from shared.db.base import Base  # noqa: E402
-
 # Importing via the package __init__ triggers all model registrations.
 import models  # noqa: E402, F401  (social-api/models/__init__.py)
+
+from shared.db.base import Base  # noqa: E402
 
 target_metadata = Base.metadata
 

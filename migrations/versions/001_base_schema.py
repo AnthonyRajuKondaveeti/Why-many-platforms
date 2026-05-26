@@ -593,7 +593,10 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # Drop RLS policies first (implicitly dropped with table, but explicit is safer)
-    for table in ("audit_log", "ai_suggestions", "leads", "inbox_messages", "posts", "connected_accounts"):
+    tables = (
+        "audit_log", "ai_suggestions", "leads", "inbox_messages", "posts", "connected_accounts"
+    )
+    for table in tables:
         op.execute(f"DROP POLICY IF EXISTS {table}_select ON {table}")
         op.execute(f"DROP POLICY IF EXISTS {table}_insert ON {table}")
         op.execute(f"DROP POLICY IF EXISTS {table}_update ON {table}")

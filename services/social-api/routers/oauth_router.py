@@ -31,12 +31,10 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Annotated
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from shared.config.secrets import get_secret_provider
@@ -240,7 +238,7 @@ async def instagram_oauth_callback(
                     "platform": "instagram",
                     "platform_user_id": token_pair.platform_user_id,
                     "connected_by": user_id_str,
-                    "connected_at": datetime.now(timezone.utc).isoformat(),
+                    "connected_at": datetime.now(UTC).isoformat(),
                 },
             ),
             partition_key=str(org_id),

@@ -18,7 +18,13 @@ The source_message relationship links back to the inbox message that
 generated this lead — used for context when the sales rep follows up.
 """
 
+from __future__ import annotations
+
 import uuid
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.social_api.models.inbox_model import InboxMessage
 
 import sqlalchemy as sa
 from sqlalchemy import ForeignKey, SmallInteger, Text
@@ -97,6 +103,6 @@ class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    source_message: Mapped["InboxMessage | None"] = relationship(  # type: ignore[name-defined]
+    source_message: Mapped[InboxMessage | None] = relationship(  # type: ignore[name-defined]
         back_populates="lead",
     )

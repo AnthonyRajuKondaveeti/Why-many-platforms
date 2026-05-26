@@ -11,7 +11,13 @@ The acceptance rate per tenant is monitored — a drop below 30% for 3
 consecutive days triggers a prompt quality alert (see Phase 3B).
 """
 
+from __future__ import annotations
+
 import uuid
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.social_api.models.inbox_model import InboxMessage
 
 import sqlalchemy as sa
 from sqlalchemy import ForeignKey, Text
@@ -51,6 +57,6 @@ class AiSuggestion(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    message: Mapped["InboxMessage"] = relationship(  # type: ignore[name-defined]
+    message: Mapped[InboxMessage] = relationship(  # type: ignore[name-defined]
         back_populates="ai_suggestions",
     )

@@ -2,14 +2,14 @@
 
 import time
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 from shared.core.logging import get_logger
 
 logger = get_logger(__name__)
 
 
-class CircuitState(str, Enum):
+class CircuitState(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
@@ -47,7 +47,10 @@ class CircuitBreaker:
         if self._failure_count >= self.failure_threshold:
             self._state = CircuitState.OPEN
             self._opened_at = time.monotonic()
-            logger.warning(f"Circuit breaker [{self.name}] OPENED after {self._failure_count} failures")
+            logger.warning(
+                "Circuit breaker [%s] OPENED after %d failures",
+                self.name, self._failure_count,
+            )
 
     def is_open(self) -> bool:
         return self.state == CircuitState.OPEN

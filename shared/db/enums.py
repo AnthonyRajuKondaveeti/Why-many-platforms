@@ -7,7 +7,7 @@ Python values and the PostgreSQL type values always stay in sync.
 import enum
 
 
-class PlatformType(str, enum.Enum):
+class PlatformType(enum.StrEnum):
     INSTAGRAM = "instagram"
     FACEBOOK = "facebook"
     LINKEDIN = "linkedin"
@@ -16,7 +16,7 @@ class PlatformType(str, enum.Enum):
     TELEGRAM = "telegram"
 
 
-class PostStatus(str, enum.Enum):
+class PostStatus(enum.StrEnum):
     DRAFT = "draft"
     SCHEDULED = "scheduled"
     PUBLISHING = "publishing"
@@ -24,14 +24,14 @@ class PostStatus(str, enum.Enum):
     FAILED = "failed"
 
 
-class MessageType(str, enum.Enum):
+class MessageType(enum.StrEnum):
     DM = "dm"
     COMMENT = "comment"
     MENTION = "mention"
     REACTION = "reaction"
 
 
-class MessageStatus(str, enum.Enum):
+class MessageStatus(enum.StrEnum):
     UNREAD = "unread"
     READ = "read"
     REPLIED = "replied"

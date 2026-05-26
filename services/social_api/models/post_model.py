@@ -19,8 +19,14 @@ before the post is created). The platform connector reads this array and
 attaches media during publishing.
 """
 
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.social_api.models.account_model import ConnectedAccount
 
 import sqlalchemy as sa
 from sqlalchemy import ForeignKey, SmallInteger, Text
@@ -86,7 +92,7 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     platform_post_id: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
-        comment="ID returned by the platform after successful publish. Used for analytics fetching.",
+        comment="ID returned by the platform after successful publish. Used for analytics.",
     )
     retry_count: Mapped[int] = mapped_column(
         SmallInteger,
@@ -101,6 +107,6 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    connected_account: Mapped["ConnectedAccount"] = relationship(  # type: ignore[name-defined]
+    connected_account: Mapped[ConnectedAccount] = relationship(  # type: ignore[name-defined]
         back_populates="posts",
     )

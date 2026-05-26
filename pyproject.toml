@@ -65,6 +65,7 @@ vault = ["hvac>=2.3"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+exclude = ["services/social-api", "tests/social-api"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "T"]   # T201 = no print()

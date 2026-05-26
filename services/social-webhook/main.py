@@ -1,11 +1,12 @@
 """social-webhook — FastAPI application factory. Phase 2."""
 
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from services.social_webhook.config import Settings
 from services.social_webhook.routers import (
-    instagram_webhook_router,
     facebook_webhook_router,
+    instagram_webhook_router,
     linkedin_webhook_router,
     x_webhook_router,
     youtube_webhook_router,

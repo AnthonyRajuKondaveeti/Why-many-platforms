@@ -37,7 +37,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -68,7 +68,7 @@ async def check_redis(
         await asyncio.wait_for(client.ping(), timeout=timeout)
         latency = (time.perf_counter() - start) * 1000
         return {"ok": True, "latency_ms": round(latency, 2)}
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("health: Redis PING timed out after %.1fs", timeout)
         return {"ok": False, "error": "TimeoutError"}
     except Exception as exc:
@@ -100,7 +100,7 @@ async def check_postgres(
         await asyncio.wait_for(_probe(), timeout=timeout)
         latency = (time.perf_counter() - start) * 1000
         return {"ok": True, "latency_ms": round(latency, 2)}
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("health: Postgres probe timed out after %.1fs", timeout)
         return {"ok": False, "error": "TimeoutError"}
     except Exception as exc:
@@ -135,5 +135,5 @@ def build_health_response(
     http_code = 200 if all_ok else 503
     # ISO-8601 UTC timestamp lets incident reviews answer "was the service
     # degraded at 14:23:07?" without relying on log timestamps alone.
-    timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     return {"status": status, "checks": checks, "timestamp": timestamp}, http_code

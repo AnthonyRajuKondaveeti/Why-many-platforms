@@ -25,12 +25,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
+from shared.config.secrets import SecretProvider
 from shared.connectors.base import (
     AnalyticsSnapshot,
     ConnectorResult,
@@ -40,7 +41,6 @@ from shared.connectors.base import (
     TokenPair,
     WebhookValidationResult,
 )
-from shared.config.secrets import SecretProvider
 
 logger = logging.getLogger(__name__)
 
@@ -184,11 +184,15 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"token request failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"token request failed: {type(exc).__name__}"
+            )
 
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", "60"))
-            return ConnectorResult.err("rate_limited", "rate limited by Instagram", retry_after=retry_after)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited by Instagram", retry_after=retry_after
+            )
 
         if resp.status_code != 200:
             body = self._safe_json(resp)
@@ -198,8 +202,12 @@ class InstagramConnector:
                 resp.status_code, err_type,
             )
             if resp.status_code in (400, 401):
-                return ConnectorResult.err("invalid_code", "authorization code rejected by Instagram")
-            return ConnectorResult.err("platform_error", f"token endpoint returned {resp.status_code}")
+                return ConnectorResult.err(
+                    "invalid_code", "authorization code rejected by Instagram"
+                )
+            return ConnectorResult.err(
+                "platform_error", f"token endpoint returned {resp.status_code}"
+            )
 
         body = resp.json()
         return ConnectorResult.ok(
@@ -224,16 +232,20 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"long-lived exchange failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"long-lived exchange failed: {type(exc).__name__}"
+            )
 
         if resp.status_code != 200:
             logger.warning("instagram: ig_exchange_token returned status=%d", resp.status_code)
-            return ConnectorResult.err("platform_error", f"ig_exchange_token returned {resp.status_code}")
+            return ConnectorResult.err(
+                "platform_error", f"ig_exchange_token returned {resp.status_code}"
+            )
 
         body = resp.json()
         access_token: str = body.get("access_token", "")
         expires_in_sec = int(body.get("expires_in", _LONG_LIVED_TOKEN_TTL_DAYS * 86400))
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in_sec)
+        expires_at = datetime.now(UTC) + timedelta(seconds=expires_in_sec)
 
         # Fetch profile to resolve user_id and username
         platform_user_id, platform_username = await self._fetch_basic_profile(access_token)
@@ -272,23 +284,31 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"token refresh failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"token refresh failed: {type(exc).__name__}"
+            )
 
         if resp.status_code == 400:
             logger.warning("instagram: ig_refresh_token rejected (400) — token expired or revoked")
-            return ConnectorResult.err("unauthorized", "Instagram token expired or revoked; re-auth required")
+            return ConnectorResult.err(
+                "unauthorized", "Instagram token expired or revoked; re-auth required"
+            )
 
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", "300"))
-            return ConnectorResult.err("rate_limited", "rate limited during token refresh", retry_after=retry_after)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited during token refresh", retry_after=retry_after
+            )
 
         if resp.status_code != 200:
-            return ConnectorResult.err("platform_error", f"ig_refresh_token returned {resp.status_code}")
+            return ConnectorResult.err(
+                "platform_error", f"ig_refresh_token returned {resp.status_code}"
+            )
 
         body = resp.json()
         access_token: str = body.get("access_token", "")
         expires_in_sec = int(body.get("expires_in", _LONG_LIVED_TOKEN_TTL_DAYS * 86400))
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in_sec)
+        expires_at = datetime.now(UTC) + timedelta(seconds=expires_in_sec)
 
         return ConnectorResult.ok(
             TokenPair(
@@ -330,14 +350,21 @@ class InstagramConnector:
                 params=create_params,
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"media create failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"media create failed: {type(exc).__name__}"
+            )
 
         if create_resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(create_resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if create_resp.status_code not in (200, 201):
-            return ConnectorResult.err("platform_error", f"media create returned {create_resp.status_code}")
+            return ConnectorResult.err(
+                "platform_error", f"media create returned {create_resp.status_code}"
+            )
 
         creation_id = create_resp.json().get("id", "")
 
@@ -351,21 +378,28 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"media publish failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"media publish failed: {type(exc).__name__}"
+            )
 
         if pub_resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(pub_resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if pub_resp.status_code not in (200, 201):
-            return ConnectorResult.err("platform_error", f"media_publish returned {pub_resp.status_code}")
+            return ConnectorResult.err(
+                "platform_error", f"media_publish returned {pub_resp.status_code}"
+            )
 
         post_id = pub_resp.json().get("id", "")
         return ConnectorResult.ok(
             PublishResult(
                 platform_post_id=post_id,
                 url=f"https://www.instagram.com/p/{post_id}/",
-                published_at=datetime.now(timezone.utc),
+                published_at=datetime.now(UTC),
             )
         )
 
@@ -388,14 +422,21 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"fetch_messages failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"fetch_messages failed: {type(exc).__name__}"
+            )
 
         if resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if resp.status_code != 200:
-            return ConnectorResult.err("platform_error", f"conversations returned {resp.status_code}")
+            return ConnectorResult.err(
+                "platform_error", f"conversations returned {resp.status_code}"
+            )
 
         messages: list[InboxMessage] = []
         for conv in resp.json().get("data", []):
@@ -435,11 +476,16 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"fetch_comments failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"fetch_comments failed: {type(exc).__name__}"
+            )
 
         if resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if resp.status_code != 200:
             return ConnectorResult.err("platform_error", f"comments returned {resp.status_code}")
@@ -484,7 +530,10 @@ class InstagramConnector:
 
         if resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if resp.status_code not in (200, 201):
             return ConnectorResult.err("platform_error", f"reply returned {resp.status_code}")
@@ -509,14 +558,19 @@ class InstagramConnector:
                 },
             )
         except httpx.RequestError as exc:
-            return ConnectorResult.err("network_error", f"fetch_analytics failed: {type(exc).__name__}")
+            return ConnectorResult.err(
+                "network_error", f"fetch_analytics failed: {type(exc).__name__}"
+            )
 
         if resp.status_code == 404:
             return ConnectorResult.err("not_found", f"post {post_id} not found on Instagram")
 
         if resp.status_code == 429:
             retry_after, remaining = self._parse_rate_limit(resp)
-            return ConnectorResult.err("rate_limited", "rate limited", retry_after=retry_after, rate_limit_remaining=remaining)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
 
         if resp.status_code != 200:
             return ConnectorResult.err("platform_error", f"insights returned {resp.status_code}")
@@ -535,7 +589,7 @@ class InstagramConnector:
                 comments=metrics.get("comments_count", 0),
                 shares=metrics.get("shares", 0),
                 saves=metrics.get("saved", 0),
-                synced_at=datetime.now(timezone.utc),
+                synced_at=datetime.now(UTC),
             )
         )
 
@@ -607,7 +661,7 @@ class InstagramConnector:
         try:
             return datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
         except (ValueError, AttributeError):
-            return datetime.now(timezone.utc)
+            return datetime.now(UTC)
 
     @staticmethod
     def _safe_json(resp: httpx.Response) -> Any:

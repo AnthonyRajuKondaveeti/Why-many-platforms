@@ -13,11 +13,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import sys
-import time
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -137,6 +133,7 @@ class TestTraceIdHeader:
         """Minimal FastAPI app with TraceIdMiddleware."""
         from fastapi import FastAPI
         from fastapi.responses import PlainTextResponse
+
         from shared.observability.tracing import TraceIdMiddleware
 
         app = FastAPI()
@@ -178,7 +175,6 @@ class TestTraceIdHeader:
         """No X-Trace-Id header when no OTel span is active (NOOP provider)."""
         import httpx
         from opentelemetry import trace
-        from opentelemetry.trace import NonRecordingSpan, INVALID_SPAN_CONTEXT
 
         # Use the default NOOP provider (no active span).
         trace.set_tracer_provider(trace.ProxyTracerProvider())
@@ -205,7 +201,7 @@ class TestPrometheusMetrics:
 
         from fastapi import FastAPI
         from fastapi.responses import PlainTextResponse
-        from prometheus_client import REGISTRY
+
         from shared.observability.metrics import HTTP_REQUEST_DURATION, PrometheusMiddleware
 
         app = FastAPI()
@@ -245,7 +241,6 @@ class TestPrometheusMetrics:
 
     def test_webhook_counter_increments(self) -> None:
         """WEBHOOK_EVENTS_TOTAL must increment when .labels().inc() is called."""
-        from prometheus_client import REGISTRY
         from shared.observability.metrics import WEBHOOK_EVENTS_TOTAL
 
         def _get_count(platform: str, status: str) -> float:
@@ -431,6 +426,7 @@ class TestLoggingConfig:
         """_add_trace_context must populate trace_id when a span is active."""
         from opentelemetry import trace
         from opentelemetry.sdk.trace import TracerProvider
+
         from shared.observability.logging import _add_trace_context
 
         provider = TracerProvider()

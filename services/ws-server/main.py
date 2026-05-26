@@ -2,7 +2,6 @@
 
 import socketio
 from services.ws_server.config import Settings
-from services.ws_server.services.event_fan_out import EventFanOut
 
 settings = Settings()
 
