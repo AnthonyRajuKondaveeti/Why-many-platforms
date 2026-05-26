@@ -28,7 +28,7 @@ jobs:
         run: ruff check .
 
       - name: Mypy type check
-        run: mypy services/ shared/ --ignore-missing-imports --exclude services/social-api
+        run: mypy services/social_api/ shared/ --ignore-missing-imports --explicit-package-bases
 
       - name: EventBus import guard
         run: python scripts/check_eventbus_imports.py

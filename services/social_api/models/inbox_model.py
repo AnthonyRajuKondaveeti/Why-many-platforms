@@ -18,7 +18,7 @@ Relationships:
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from services.social_api.models.account_model import ConnectedAccount
@@ -89,7 +89,7 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         comment="Raw message body. PII is preserved here; stripping happens in AI worker.",
     )
-    metadata_: Mapped[dict | None] = mapped_column(
+    metadata_: Mapped[dict[str, Any] | None] = mapped_column(
         "metadata",
         JSONB,
         nullable=True,
@@ -109,13 +109,13 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    connected_account: Mapped[ConnectedAccount] = relationship(  # type: ignore[name-defined]
+    connected_account: Mapped[ConnectedAccount] = relationship(
         back_populates="inbox_messages",
     )
-    ai_suggestions: Mapped[list[AiSuggestion]] = relationship(  # type: ignore[name-defined]
+    ai_suggestions: Mapped[list[AiSuggestion]] = relationship(
         back_populates="message",
     )
-    lead: Mapped[Lead | None] = relationship(  # type: ignore[name-defined]
+    lead: Mapped[Lead | None] = relationship(
         back_populates="source_message",
         uselist=False,
     )

@@ -11,12 +11,19 @@ The legacy set_log_context() / JsonFormatter API is replaced by:
   - configure_logging() — called once at service startup
 """
 
-from shared.observability.logging import (  # noqa: F401
+from shared.observability.logging import (
     bind_request_context,
     clear_request_context,
     configure_logging,
     get_logger,
 )
+
+__all__ = [
+    "bind_request_context",
+    "clear_request_context",
+    "configure_logging",
+    "get_logger",
+]
 
 # Legacy alias — code that imported set_log_context should migrate to
 # bind_request_context. Kept here to avoid hard import errors during transition.

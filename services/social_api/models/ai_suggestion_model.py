@@ -57,6 +57,6 @@ class AiSuggestion(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    message: Mapped[InboxMessage] = relationship(  # type: ignore[name-defined]
+    message: Mapped[InboxMessage] = relationship(
         back_populates="ai_suggestions",
     )

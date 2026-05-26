@@ -33,7 +33,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -124,14 +124,14 @@ class AwsSecretsManagerProvider:
 
     async def _fetch_from_aws(self, key: str) -> str:
         """Execute the AWS API call in a thread to avoid blocking the event loop."""
-        import aiobotocore.session  # type: ignore[import]
+        import aiobotocore.session
 
         async def _call() -> str:
             session = aiobotocore.session.get_session()
             async with session.create_client("secretsmanager", region_name=self._region) as client:
                 try:
                     response = await client.get_secret_value(SecretId=key)
-                    return response.get("SecretString", "")
+                    return cast(str, response.get("SecretString", ""))
                 except client.exceptions.ResourceNotFoundException:
                     raise SecretNotFoundError(key)
                 except client.exceptions.AccessDeniedException as exc:
@@ -182,23 +182,23 @@ class VaultProvider:
 
     def _fetch_sync(self, key: str) -> str:
         """Synchronous fetch — must only be called via asyncio.to_thread()."""
-        import hvac  # type: ignore[import]
-        import hvac.exceptions  # type: ignore[import]
+        import hvac
+        import hvac.exceptions
 
         # Lazy init or re-auth if token expired
         if self._client is None:
-            client = hvac.Client(url=self._vault_addr)
-            client.auth.approle.login(
+            new_client = hvac.Client(url=self._vault_addr)
+            new_client.auth.approle.login(
                 role_id=self._role_id,
                 secret_id=self._secret_id,
             )
-            self._client = client
+            self._client = new_client
 
-        client = self._client  # type: ignore[assignment]
+        client: Any = self._client
 
         try:
             result = client.secrets.kv.v2.read_secret_version(path=key)
-            return result["data"]["data"]["value"]
+            return cast(str, result["data"]["data"]["value"])
         except hvac.exceptions.InvalidPath:
             raise SecretNotFoundError(key)
 

@@ -31,8 +31,12 @@ Design notes
 
 from __future__ import annotations
 
+from typing import Any, cast
+
+import redis.asyncio
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from shared.core.health import build_health_response, check_postgres, check_redis
 from shared.db.session import get_engine
@@ -81,11 +85,15 @@ async def readiness() -> JSONResponse:
     return JSONResponse(content=body, status_code=code)
 
 
-async def _run_checks(redis_client, engine):  # type: ignore[no-untyped-def]
+async def _run_checks(
+    redis_client: Any,
+    engine: AsyncEngine,
+) -> tuple[Any, Any]:
     """Run Redis and Postgres checks concurrently for minimum latency."""
     import asyncio
 
-    return await asyncio.gather(
+    results = await asyncio.gather(
         check_redis(redis_client, timeout=1.0),
         check_postgres(engine, timeout=2.0),
     )
+    return cast(tuple[Any, Any], tuple(results))

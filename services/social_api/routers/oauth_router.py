@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -291,7 +292,7 @@ async def instagram_webhook_verify(
 # ── POST /oauth/webhook/instagram (event delivery) ────────────────────────────
 
 @router.post("/oauth/webhook/instagram", status_code=200, include_in_schema=False)
-async def instagram_webhook_event(request: Request) -> dict:
+async def instagram_webhook_event(request: Request) -> dict[str, Any]:
     """Receive Instagram webhook event delivery.
 
     Validates X-Hub-Signature-256 before processing. Always returns 200

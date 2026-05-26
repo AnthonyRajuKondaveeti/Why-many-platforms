@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from services.social_api.models.account_model import ConnectedAccount
@@ -70,7 +70,7 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         comment="Post body text. May include hashtags and @mentions.",
     )
-    media_urls: Mapped[dict | None] = mapped_column(
+    media_urls: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB,
         nullable=True,
         comment='JSONB array of CDN URLs: ["https://cdn.../img1.jpg", ...]. NULL = text-only post.',
@@ -107,6 +107,6 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    connected_account: Mapped[ConnectedAccount] = relationship(  # type: ignore[name-defined]
+    connected_account: Mapped[ConnectedAccount] = relationship(
         back_populates="posts",
     )

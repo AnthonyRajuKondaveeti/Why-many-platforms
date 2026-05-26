@@ -9,6 +9,7 @@ log scrubbing is not required.
 """
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -26,7 +27,7 @@ class PycoreEvent(BaseModel):
     org_id: str
     trace_id: str = ""
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    payload: dict = Field(default_factory=dict)
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 # ── Topic constants ────────────────────────────────────────────────────────────

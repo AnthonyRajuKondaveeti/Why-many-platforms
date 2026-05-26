@@ -1,5 +1,7 @@
 """Linkedin platform connector. Phase TODO."""
 
+from typing import Any
+
 from shared.connectors.base import AnalyticsData, InboxMessage, PublishResult
 from shared.core.logging import get_logger
 
@@ -9,10 +11,10 @@ logger = get_logger(__name__)
 class LinkedinConnector:
     platform = "linkedin"
 
-    async def exchange_code(self, code: str, redirect_uri: str) -> dict:
+    async def exchange_code(self, code: str, redirect_uri: str) -> dict[str, Any]:
         raise NotImplementedError
 
-    async def refresh_token(self, refresh_token: str) -> dict:
+    async def refresh_token(self, refresh_token: str) -> dict[str, Any]:
         raise NotImplementedError
 
     async def publish_post(

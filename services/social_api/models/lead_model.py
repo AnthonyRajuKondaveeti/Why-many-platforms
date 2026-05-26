@@ -21,7 +21,7 @@ generated this lead — used for context when the sales rep follows up.
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from services.social_api.models.inbox_model import InboxMessage
@@ -95,7 +95,7 @@ class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     )
 
     # ── Extra data ────────────────────────────────────────────────────────────
-    extra: Mapped[dict | None] = mapped_column(
+    extra: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB,
         nullable=True,
         server_default=sa.text("'{}'::jsonb"),
@@ -103,6 +103,6 @@ class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    source_message: Mapped[InboxMessage | None] = relationship(  # type: ignore[name-defined]
+    source_message: Mapped[InboxMessage | None] = relationship(
         back_populates="lead",
     )

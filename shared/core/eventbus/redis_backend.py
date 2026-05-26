@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import redis.asyncio
 
@@ -220,7 +221,7 @@ class RedisStreamsEventBus:
         handler: Callable[[PycoreEvent], Awaitable[None]],
     ) -> None:
         """Issue one XREADGROUP call and process all returned entries."""
-        streams_arg = {key: read_id for key in stream_keys}
+        streams_arg: dict[Any, Any] = {key: read_id for key in stream_keys}
         messages = await self._redis.xreadgroup(
             group,
             consumer,
@@ -242,7 +243,7 @@ class RedisStreamsEventBus:
         self,
         stream_key: str,
         msg_id: bytes | str,
-        fields: dict,
+        fields: dict[bytes | str, bytes | str],
         handler: Callable[[PycoreEvent], Awaitable[None]],
         max_retries: int,
     ) -> None:
@@ -325,7 +326,7 @@ class RedisStreamsEventBus:
         self,
         stream_key: str,
         msg_id_str: str,
-        fields: dict,
+        fields: dict[bytes | str, bytes | str],
         event_type_str: str,
         delivery_count: int,
         reason: str = "max_retries_exceeded",

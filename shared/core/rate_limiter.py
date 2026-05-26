@@ -50,5 +50,8 @@ class TokenBucketRateLimiter:
             return 0
         end
         """
-        result = await self.redis.eval(lua, 1, key, self.capacity, self.refill_rate, tokens, now)
+        result = await self.redis.eval(  # type: ignore[misc]
+            lua, 1, key,
+            str(self.capacity), str(self.refill_rate), str(tokens), str(now),
+        )
         return bool(result)

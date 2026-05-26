@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, TypeVar, runtime_checkable
 
+from typing import TypedDict
+
 T = TypeVar("T")
 
 
@@ -179,6 +181,16 @@ class InboxMessage:
 
 
 # ── Analytics types ────────────────────────────────────────────────────────────
+
+
+class AnalyticsData(TypedDict, total=False):
+    """Generic analytics dict returned by stub connectors."""
+
+    followers: int
+    impressions: int
+    reach: int
+    engagement_rate: float
+
 
 @dataclass
 class AnalyticsSnapshot:

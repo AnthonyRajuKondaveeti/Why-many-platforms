@@ -17,6 +17,7 @@ Connection pool settings mirror PgBouncer's philosophy:
 
 import asyncio
 import os
+from typing import Any
 
 import redis.asyncio
 from redis.asyncio.connection import ConnectionPool
@@ -130,7 +131,7 @@ def celery_result_backend_url() -> str:
     return os.getenv("CELERY_RESULT_BACKEND_URL", _redis_url(db=2))
 
 
-def get_celery_config() -> dict:
+def get_celery_config() -> dict[str, Any]:
     """Return a dict of Celery configuration keys ready for ``app.config_from_object``.
 
     Includes:

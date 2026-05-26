@@ -15,6 +15,7 @@ than compactness.
 """
 
 import uuid
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Text
@@ -53,7 +54,7 @@ class AuditLog(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
         nullable=False,
         comment="PK of the affected row.",
     )
-    diff: Mapped[dict] = mapped_column(
+    diff: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         nullable=False,
         server_default=sa.text("'{}'::jsonb"),

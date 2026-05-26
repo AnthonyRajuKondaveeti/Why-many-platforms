@@ -38,7 +38,7 @@ import logging
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import jwt
@@ -51,6 +51,14 @@ from shared.auth.rbac import Role
 from shared.config.secrets import SecretProvider, get_secret_provider
 from shared.db.rls import set_rls_context
 from shared.db.session import get_async_session
+
+__all__ = [
+    "JWTClaims",
+    "Role",
+    "get_authed_session",
+    "get_current_claims",
+    "get_secret_provider_dep",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +149,7 @@ async def get_current_claims(
     # Decode and verify in one call. PyJWT verifies signature before claims,
     # giving uniform timing across all failure modes.
     try:
-        payload: dict = jwt.decode(
+        payload: dict[str, Any] = jwt.decode(
             token,
             public_key_pem,
             algorithms=["RS256"],

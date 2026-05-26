@@ -1,7 +1,10 @@
 """FastAPI dependency providers for social-api."""
 
+from collections.abc import AsyncGenerator
+
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.core.logging import get_logger
 from shared.db.rls import set_rls_context
@@ -11,7 +14,9 @@ logger = get_logger(__name__)
 bearer = HTTPBearer()
 
 
-async def get_db_session(token: HTTPAuthorizationCredentials = Depends(bearer)):
+async def get_db_session(
+    token: HTTPAuthorizationCredentials = Depends(bearer),
+) -> AsyncGenerator[AsyncSession, None]:
     """Yield a DB session with RLS context set from JWT claims."""
     # TODO: decode JWT, extract org_id
     org_id = _decode_jwt(token.credentials)

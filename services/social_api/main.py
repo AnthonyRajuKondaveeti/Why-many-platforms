@@ -57,7 +57,7 @@ from shared.observability.tracing import TraceIdMiddleware, configure_tracing
 
 logger = logging.getLogger(__name__)
 
-settings = Settings()
+settings = Settings()  # type: ignore[call-arg]
 
 # ── Observability — configure at import time so every log line has context ────
 #
@@ -83,7 +83,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # ── Startup ───────────────────────────────────────────────────────────────
 
     # 1. Database — warm the async connection pool
-    await init_db(
+    init_db(
         database_url=settings.database_url,
         pool_size=settings.database_pool_size,
         echo=False,
@@ -91,7 +91,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("social-api: database pool ready")
 
     # 2. Redis — async connection pool (used for OAuth state, caching)
-    redis_client = aioredis.from_url(
+    redis_client: aioredis.Redis = aioredis.from_url(  # type: ignore[no-untyped-call]
         settings.redis_url,
         encoding="utf-8",
         decode_responses=False,  # Keep bytes for state payload
@@ -102,7 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("social-api: redis connected")
 
     # 3. EventBus — Redis Streams backend
-    event_bus = await get_event_bus(redis_url=settings.redis_url)
+    event_bus = get_event_bus(redis_client=redis_client)
     app.state.event_bus = event_bus
     logger.info("social-api: event bus ready")
 
@@ -117,7 +117,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Close EventBus connections
     try:
         from shared.core.eventbus.factory import close_event_bus
-        await close_event_bus()
+        await close_event_bus(event_bus)
         logger.info("social-api: event bus closed")
     except Exception as exc:
         logger.warning("social-api: event bus close error: %s", type(exc).__name__)

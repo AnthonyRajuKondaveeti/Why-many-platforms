@@ -70,7 +70,7 @@ def get_event_bus(
     Raises:
         ValueError: If EVENT_BUS_BACKEND is set to an unknown value.
     """
-    resolved_backend = (backend or os.getenv("EVENT_BUS_BACKEND", _BACKEND_REDIS)).lower()
+    resolved_backend = (backend or os.getenv("EVENT_BUS_BACKEND", _BACKEND_REDIS) or _BACKEND_REDIS).lower()
 
     if resolved_backend not in _VALID_BACKENDS:
         raise ValueError(

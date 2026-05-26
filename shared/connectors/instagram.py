@@ -156,7 +156,7 @@ class InstagramConnector:
             code, redirect_uri, code_verifier, client_secret
         )
         if not short_result.success:
-            return short_result  # type: ignore[return-value]
+            return short_result
 
         assert short_result.data is not None
         short_token = short_result.data.access_token

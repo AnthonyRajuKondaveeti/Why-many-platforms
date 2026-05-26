@@ -98,10 +98,10 @@ class ConnectedAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Relationships ────────────────────────────────────────────────────────
-    posts: Mapped[list[Post]] = relationship(  # type: ignore[name-defined]
+    posts: Mapped[list[Post]] = relationship(
         back_populates="connected_account",
     )
-    inbox_messages: Mapped[list[InboxMessage]] = relationship(  # type: ignore[name-defined]
+    inbox_messages: Mapped[list[InboxMessage]] = relationship(
         back_populates="connected_account",
     )
 

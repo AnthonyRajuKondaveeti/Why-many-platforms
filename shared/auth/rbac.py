@@ -25,7 +25,8 @@ Both responses use identical timing to prevent role-inference oracles.
 from __future__ import annotations
 
 import enum
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, HTTPException
 
@@ -128,7 +129,7 @@ def has_permission(role: Role, permission: Permission) -> bool:
 
 # ── FastAPI dependency factory ────────────────────────────────────────────────
 
-def require_permission(permission: Permission):
+def require_permission(permission: Permission) -> Callable[..., Any]:
     """Return a FastAPI dependency that enforces *permission* on the caller.
 
     Usage::
