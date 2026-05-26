@@ -1,0 +1,128 @@
+version: "3.9"
+
+# All secrets come from .env (copy .env.example → .env and fill values).
+# No credentials are hardcoded here.
+#
+# Usage:
+#   docker compose up -d              # start all services
+#   docker compose -f docker-compose.yml -f docker/docker-compose.override.yml up
+#                                     # dev mode with hot-reload
+#   docker compose -f docker-compose.yml -f infra/docker-compose.observability.yml up
+#                                     # with full observability stack
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+
+  social-api:
+    build:
+      context: .
+      dockerfile: services/social-api/Dockerfile
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+      EVENT_BUS_URL: redis://redis:6379/1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  social-webhook:
+    build:
+      context: .
+      dockerfile: services/social-webhook/Dockerfile
+    ports:
+      - "8001:8001"
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      EVENT_BUS_URL: redis://redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  ws-server:
+    build:
+      context: .
+      dockerfile: services/ws-server/Dockerfile
+    ports:
+      - "8002:8002"
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      EVENT_BUS_URL: redis://redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ── Celery workers (per-queue) ─────────────────────────────────────────────
+  # In production use separate Deployments (see k8s/celery-workers/).
+  # Here all queues share one container for dev convenience.
+  # Override 'command' to start a single-queue worker (see workers/README.md).
+  celery-worker:
+    build:
+      context: .
+      dockerfile: workers/Dockerfile
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=publishing_queue,ai_queue,inbox_queue,analytics_queue,token_refresh_queue
+        --concurrency=4
+        --prefetch-multiplier=1
+    env_file: .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Celery beat (scheduler) ────────────────────────────────────────────────
+  # Only ONE beat process must run — never scale this service horizontally.
+  celery-beat:
+    build:
+      context: .
+      dockerfile: workers/Dockerfile
+    command: >
+      celery -A workers.celery.app beat
+        --loglevel=info
+        --schedule=/tmp/celerybeat-schedule
+    env_file: .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

@@ -1,0 +1,45 @@
+"""Pydantic event envelope schema and topic constants for the PyCore EventBus.
+
+PII Rule: payload contents must never be logged at INFO level or above because
+they may contain sender names, message bodies, and account tokens in transit.
+Only the safe fields (event_id, event_type, org_id, trace_id) are permitted
+in structured log entries at INFO or WARNING level. Full payload is only
+acceptable at DEBUG level, and only in development/staging environments where
+log scrubbing is not required.
+"""
+
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+
+class PycoreEvent(BaseModel):
+    """Canonical event envelope for all inter-service events in the PyCore platform.
+
+    All fields except ``payload`` are safe to log. The ``payload`` dict carries
+    the event-specific data and must be treated as potentially PII-bearing.
+    """
+
+    event_id: str = Field(default_factory=lambda: str(uuid4()))
+    event_type: str
+    org_id: str
+    trace_id: str = ""
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    payload: dict = Field(default_factory=dict)
+
+
+# ── Topic constants ────────────────────────────────────────────────────────────
+
+# Core platform topics (Phase 0)
+TOPIC_INBOX_MESSAGE_RECEIVED = "social.inbox.message_received"
+TOPIC_POST_PUBLISHED = "social.post.published"
+TOPIC_ANALYTICS_SYNCED = "social.analytics.synced"
+TOPIC_LEAD_CAPTURED = "social.lead.captured"
+TOPIC_AI_REPLY_GENERATED = "social.ai.reply_generated"
+
+# OAuth / account lifecycle topics (Phase 1+)
+TOPIC_TOKEN_REFRESHED = "social.account.token_refreshed"
+TOPIC_TOKEN_EXPIRED = "social.account.token_expired"
+TOPIC_ACCOUNT_CONNECTED = "social.account.connected"
+TOPIC_ACCOUNT_DISCONNECTED = "social.account.disconnected"

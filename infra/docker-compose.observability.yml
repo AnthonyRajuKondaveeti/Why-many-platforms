@@ -1,0 +1,184 @@
+# docker-compose.observability.yml — PyCore Social Hub observability stack
+#
+# Starts: Prometheus, Loki, Promtail, Grafana, Jaeger
+#
+# Usage (merge with main docker-compose.yml):
+#   docker compose -f docker-compose.yml -f infra/docker-compose.observability.yml up
+#
+# Or stand-alone for local observability dev:
+#   docker compose -f infra/docker-compose.observability.yml up
+#
+# Ports exposed on localhost:
+#   3000  Grafana UI          (admin / admin — change in production)
+#   3100  Loki push API       (used by Promtail — not user-facing)
+#   9090  Prometheus UI
+#   9093  Alertmanager UI
+#   16686 Jaeger UI
+#   16317 Jaeger OTLP gRPC    (JAEGER_ENDPOINT=jaeger:16317 in service env)
+
+version: "3.9"
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  observability:
+    name: pycore-observability
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:
+  loki-data:
+
+services:
+
+  # ── Prometheus ─────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: pycore-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"           # POST /-/reload to hot-reload config
+      - "--web.enable-admin-api"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - observability
+    logging: *default-logging
+    healthcheck:
+      test:     ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout:  10s
+      retries:  3
+
+  # ── Alertmanager ───────────────────────────────────────────────────────────
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: pycore-alertmanager
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "9093:9093"
+    networks:
+      - observability
+    logging: *default-logging
+
+  # ── Loki ───────────────────────────────────────────────────────────────────
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: pycore-loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - observability
+    logging: *default-logging
+    healthcheck:
+      test:     ["CMD", "wget", "-qO-", "http://localhost:3100/ready"]
+      interval: 30s
+      timeout:  10s
+      retries:  5
+
+  # ── Promtail ───────────────────────────────────────────────────────────────
+  promtail:
+    image: grafana/promtail:3.0.0
+    container_name: pycore-promtail
+    restart: unless-stopped
+    command: -config.file=/etc/promtail/promtail-config.yml
+    volumes:
+      - ./promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      # Mount Docker socket so Promtail can read container logs.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Mount /var/log/containers for fallback file-based scraping.
+      - /var/log:/var/log:ro
+    ports:
+      - "9080:9080"
+    networks:
+      - observability
+    depends_on:
+      loki:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ── Grafana ────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.0.0
+    container_name: pycore-grafana
+    restart: unless-stopped
+    environment:
+      # Change credentials in production via Grafana Secrets or env injection.
+      GF_SECURITY_ADMIN_USER:     admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP:     "false"
+      GF_AUTH_ANONYMOUS_ENABLED:  "false"
+      # Enable unified alerting.
+      GF_ALERTING_ENABLED:        "false"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+      # Disable telemetry in dev.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # Datasource provisioning
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      # Dashboard provider provisioning
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      # Dashboard JSON files
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - observability
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+    logging: *default-logging
+    healthcheck:
+      test:     ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout:  10s
+      retries:  3
+
+  # ── Jaeger (all-in-one — dev only) ─────────────────────────────────────────
+  # Production: use Jaeger Collector + Cassandra/Elasticsearch backend.
+  jaeger:
+    image: jaegertracing/all-in-one:1.58
+    container_name: pycore-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED:     "true"
+      SPAN_STORAGE_TYPE:          memory
+      MEMORY_MAX_TRACES:          "50000"
+      LOG_LEVEL:                  warn
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "16317:4317"    # OTLP gRPC  (set JAEGER_ENDPOINT=jaeger:4317 in services)
+      - "16318:4318"    # OTLP HTTP
+    networks:
+      - observability
+    logging: *default-logging
+    healthcheck:
+      test:     ["CMD", "wget", "-qO-", "http://localhost:16686/"]
+      interval: 30s
+      timeout:  10s
+      retries:  3

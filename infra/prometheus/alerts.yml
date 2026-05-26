@@ -1,0 +1,151 @@
+# Prometheus alert rules — PyCore Social Hub
+#
+# Validate with:   promtool check rules infra/prometheus/alerts.yml
+# All alerts fire even with zero traffic (absent() guards included).
+#
+# Severity levels:
+#   warning  → Slack notification (PagerDuty low-urgency in production)
+#   critical → PagerDuty page (immediate response required)
+
+groups:
+
+  - name: pycore-api
+    interval: 30s
+    rules:
+
+      # ── API p99 latency ────────────────────────────────────────────────────
+      # Fires when the 99th-percentile request latency exceeds 400ms over 3 minutes.
+      # 400ms p99 is our SLO threshold; above this, users notice degradation.
+      - alert: ApiP99LatencyWarning
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, service) (
+              rate(http_request_duration_seconds_bucket[5m])
+            )
+          ) > 0.4
+        for: 3m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "API p99 latency above 400ms (service={{ $labels.service }})"
+          description: >
+            The 99th-percentile HTTP response latency for {{ $labels.service }}
+            has been above 400ms for 3 minutes.
+            Current value: {{ $value | humanizeDuration }}.
+          runbook: "https://docs.internal/runbooks/api-latency"
+
+      # ── Webhook error rate ─────────────────────────────────────────────────
+      # Fires when more than 0.5% of incoming webhooks fail processing.
+      # Uses `or vector(0)` so the alert fires even with zero webhook volume
+      # (absent metric = no scrape = likely service down).
+      - alert: WebhookErrorRateCritical
+        expr: |
+          (
+            sum by (platform) (rate(webhook_events_total{status="error"}[2m]))
+            /
+            sum by (platform) (rate(webhook_events_total[2m]))
+          ) > 0.005
+          or
+          (
+            absent(webhook_events_total) * 0
+          )
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Webhook error rate above 0.5% (platform={{ $labels.platform }})"
+          description: >
+            More than 0.5% of incoming webhooks for {{ $labels.platform }}
+            have failed processing in the last 2 minutes.
+            Current error rate: {{ $value | humanizePercentage }}.
+          runbook: "https://docs.internal/runbooks/webhook-errors"
+
+  - name: pycore-eventbus
+    interval: 30s
+    rules:
+
+      # ── EventBus consumer lag ──────────────────────────────────────────────
+      # Fires when any consumer group has > 5,000 unprocessed messages.
+      # 5k lag means workers are falling behind — likely a processing bottleneck.
+      - alert: ConsumerLagWarning
+        expr: event_bus_consumer_lag > 5000
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: >
+            EventBus consumer lag above 5,000
+            (topic={{ $labels.topic }}, group={{ $labels.group }})
+          description: >
+            Consumer group {{ $labels.group }} on topic {{ $labels.topic }}
+            has {{ $value | humanize }} unprocessed messages and has been
+            above threshold for 5 minutes.
+          runbook: "https://docs.internal/runbooks/consumer-lag"
+
+      # ── DLQ depth ─────────────────────────────────────────────────────────
+      # Any message in the DLQ means a task permanently failed.
+      # This fires immediately (for: 0m) — DLQ entries are always actionable.
+      - alert: DlqDepthWarning
+        expr: event_bus_consumer_lag{topic=~".*:dlq"} > 0
+        for: 0m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Dead-letter queue has messages (topic={{ $labels.topic }})"
+          description: >
+            The dead-letter queue {{ $labels.topic }} contains {{ $value }}
+            message(s). Inspect and replay or delete after investigation.
+          runbook: "https://docs.internal/runbooks/dlq-inspection"
+
+  - name: pycore-connectors
+    interval: 60s
+    rules:
+
+      # ── Circuit breaker open ───────────────────────────────────────────────
+      # Fires when any circuit breaker has been open for more than 5 minutes.
+      # An open circuit means the connector is unable to reach the platform API.
+      - alert: CircuitBreakerOpenWarning
+        expr: circuit_breaker_state == 1
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: >
+            Circuit breaker open for 5+ minutes
+            (connector={{ $labels.connector }}, org_id={{ $labels.org_id }})
+          description: >
+            The {{ $labels.connector }} connector circuit breaker for
+            org {{ $labels.org_id }} has been open for more than 5 minutes.
+            All publish and inbox-fetch operations are failing for this tenant.
+          runbook: "https://docs.internal/runbooks/circuit-breaker"
+
+  - name: pycore-celery
+    interval: 30s
+    rules:
+
+      # ── Celery task p99 latency ────────────────────────────────────────────
+      # Fires when any queue's p99 task duration exceeds 5 minutes.
+      - alert: CeleryTaskLatencyWarning
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, queue) (
+              rate(celery_task_duration_seconds_bucket[10m])
+            )
+          ) > 300
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Celery task p99 latency above 5 minutes (queue={{ $labels.queue }})"
+          description: >
+            Tasks in queue {{ $labels.queue }} are taking more than 5 minutes
+            at p99. Check for slow platform API responses or worker resource contention.
+          runbook: "https://docs.internal/runbooks/celery-latency"

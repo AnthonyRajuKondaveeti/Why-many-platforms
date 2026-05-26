@@ -1,0 +1,19 @@
+# Grafana dashboard provider provisioning — PyCore Social Hub
+# Tells Grafana where to look for dashboard JSON files.
+
+apiVersion: 1
+
+providers:
+
+  - name:            "PyCore Dashboards"
+    orgId:           1
+    folder:          "PyCore"
+    folderUid:       "pycore"
+    type:            file
+    disableDeletion: false
+    editable:        true
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path:       /var/lib/grafana/dashboards
+      foldersFromFilesStructure: true

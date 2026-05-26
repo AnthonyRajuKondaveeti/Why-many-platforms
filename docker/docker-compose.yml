@@ -1,0 +1,15 @@
+# ╔══════════════════════════════════════════════════════════════════════════╗
+# ║  SUPERSEDED — use the root docker-compose.yml instead                   ║
+# ║                                                                          ║
+# ║  The canonical compose file is now at the project root:                  ║
+# ║    docker-compose.yml          (main services)                           ║
+# ║    docker-compose.override.yml (dev hot-reload, kept here)               ║
+# ║    docker-compose.test.yml     (CI ephemeral DB, kept here)              ║
+# ║                                                                          ║
+# ║  This file is kept for reference only and is no longer used.            ║
+# ║  The celery-workers service it referenced has been deleted;              ║
+# ║  workers now live in workers/ and use workers/Dockerfile.               ║
+# ╚══════════════════════════════════════════════════════════════════════════╝
+#
+# If you need to use the override files alongside root compose, run:
+#   docker compose -f ../docker-compose.yml -f docker-compose.override.yml up

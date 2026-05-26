@@ -1,0 +1,39 @@
+# Isolated test environment — ephemeral DB and Redis, used in CI
+version: "3.9"
+
+services:
+  postgres-test:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: pycore_test
+      POSTGRES_USER: pycore
+      POSTGRES_PASSWORD: pycore_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pycore"]
+      interval: 3s
+      retries: 10
+
+  redis-test:
+    image: redis:7-alpine
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 10
+
+  test-runner:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.test
+    environment:
+      DATABASE_URL: postgresql+asyncpg://pycore:pycore_test@postgres-test:5432/pycore_test
+      REDIS_URL: redis://redis-test:6379/0
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    command: pytest tests/ -v --tb=short

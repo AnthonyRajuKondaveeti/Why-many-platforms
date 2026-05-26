@@ -1,0 +1,46 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: pycore-social-hub-staging
+  namespace: argocd          # ArgoCD itself lives here
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  source:
+    # REQUIRED: update this URL before first deploy — replace with your GitHub org name.
+    # Example: https://github.com/acme-corp/pycore-social-hub
+    repoURL: https://github.com/your-org/pycore-social-hub
+    targetRevision: main
+    path: k8s                # ArgoCD watches the k8s/ directory in this repo
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: pycore-staging   # all resources land in staging namespace
+
+  syncPolicy:
+    automated:
+      prune: true            # remove resources deleted from git
+      selfHeal: true         # revert manual kubectl changes
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+
+  # Ignore differences that are managed outside git (e.g. HPA currentReplicas)
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler
+      jsonPointers:
+        - /status

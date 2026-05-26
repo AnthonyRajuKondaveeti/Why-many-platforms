@@ -1,0 +1,76 @@
+# Promtail configuration — PyCore Social Hub
+#
+# Scrapes Docker container stdout/stderr logs and ships them to Loki.
+# Parses PyCore's JSON log format to extract structured labels.
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/promtail-positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+    tenant_id: pycore
+
+scrape_configs:
+
+  # ── Docker container logs ────────────────────────────────────────────────
+  - job_name: pycore-docker
+    docker_sd_configs:
+      - host:             unix:///var/run/docker.sock
+        refresh_interval: 5s
+        filters:
+          # Only scrape containers that have our compose project label.
+          - name:   label
+            values: ["com.docker.compose.project=pycore-social-hub"]
+
+    relabel_configs:
+      # Use container name as the "container" label.
+      - source_labels: [__meta_docker_container_name]
+        regex:         "/(.*)"
+        target_label:  container
+
+      # Use the docker-compose service name as the "service" label.
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label:  service
+
+      # Drop promtail's own logs (avoid log-loop).
+      - source_labels: [service]
+        regex:         promtail
+        action:        drop
+
+    pipeline_stages:
+      # ── Parse JSON log lines ─────────────────────────────────────────────
+      # PyCore services emit one JSON object per line.
+      - json:
+          expressions:
+            level:    level
+            trace_id: trace_id
+            span_id:  span_id
+            org_id:   org_id
+            service:  service
+            logger:   logger
+
+      # ── Promote parsed fields to Loki stream labels ──────────────────────
+      # Keep cardinality low: only index level, service, trace_id.
+      # org_id is queryable as a JSON field but not a stream label
+      # (high cardinality — one per tenant).
+      - labels:
+          level:
+          service:
+          trace_id:
+
+      # ── Drop DEBUG logs from third-party libraries in production ─────────
+      # Comment this out in staging/dev for full verbosity.
+      # - match:
+      #     selector: '{level="debug",service=~"uvicorn|sqlalchemy"}'
+      #     action: drop
+
+      # ── Timestamp from the JSON timestamp field ──────────────────────────
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+          fallback_formats:
+            - RFC3339

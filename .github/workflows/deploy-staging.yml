@@ -1,0 +1,25 @@
+name: Deploy to Staging
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy-staging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: us-east-1
+      - name: Build and push Docker images
+        run: |
+          for svc in social-api social-webhook ws-server celery-workers; do
+            docker build -t $ECR_REGISTRY/pycore-$svc:$GITHUB_SHA -f services/$svc/Dockerfile .
+            docker push $ECR_REGISTRY/pycore-$svc:$GITHUB_SHA
+          done
+      - name: Deploy to staging via ArgoCD
+        run: |
+          kubectl apply -f k8s/ --context=staging
+          kubectl rollout status deployment/social-api -n pycore-staging

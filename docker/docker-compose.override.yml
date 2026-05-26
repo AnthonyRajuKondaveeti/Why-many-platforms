@@ -1,0 +1,22 @@
+# Developer-local overrides — not committed to CI
+# Mounts source code for hot-reload
+version: "3.9"
+
+services:
+  social-api:
+    volumes:
+      - ../services/social-api:/app/services/social-api
+      - ../shared:/app/shared
+    command: uvicorn services.social_api.main:app --host 0.0.0.0 --port 8000 --reload
+
+  social-webhook:
+    volumes:
+      - ../services/social-webhook:/app/services/social-webhook
+      - ../shared:/app/shared
+    command: uvicorn services.social_webhook.main:app --host 0.0.0.0 --port 8001 --reload
+
+  ws-server:
+    volumes:
+      - ../services/ws-server:/app/services/ws-server
+      - ../shared:/app/shared
+    command: uvicorn services.ws_server.main:app --host 0.0.0.0 --port 8002 --reload

@@ -1,0 +1,16 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: celery-workers-scaler
+  namespace: pycore
+spec:
+  scaleTargetRef:
+    name: celery-workers
+  minReplicaCount: 2
+  maxReplicaCount: 20
+  triggers:
+    - type: redis
+      metadata:
+        address: redis:6379
+        listName: celery
+        listLength: "500"

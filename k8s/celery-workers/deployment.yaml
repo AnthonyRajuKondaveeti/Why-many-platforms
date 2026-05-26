@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-workers
+  namespace: pycore
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: celery-workers
+  template:
+    metadata:
+      labels:
+        app: celery-workers
+    spec:
+      containers:
+        - name: celery-worker
+          image: ${ECR_REGISTRY}/pycore-celery-workers:${IMAGE_TAG}
+          envFrom:
+            - configMapRef:
+                name: celery-workers-config
+            - secretRef:
+                name: celery-workers-secrets

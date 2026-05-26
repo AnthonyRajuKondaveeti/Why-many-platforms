@@ -1,0 +1,61 @@
+"""Async SQLAlchemy engine factory and session lifecycle.
+
+Call init_db() once at service startup (in the FastAPI lifespan handler
+or Celery app setup). All other code uses get_async_session().
+
+The engine is module-level so it can be accessed by tests that need
+to bind connections directly (e.g. for savepoint-based test isolation).
+"""
+
+from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+_engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+def init_db(database_url: str, pool_size: int = 20, echo: bool = False) -> None:
+    """Initialise the async engine. Call once at startup."""
+    global _engine, _session_factory
+    _engine = create_async_engine(
+        database_url,
+        pool_size=pool_size,
+        max_overflow=10,
+        pool_pre_ping=True,
+        echo=echo,
+    )
+    _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+
+
+def get_engine() -> AsyncEngine:
+    """Return the engine — primarily used in tests for direct connection access."""
+    if _engine is None:
+        raise RuntimeError("Database not initialised. Call init_db() first.")
+    return _engine
+
+
+@asynccontextmanager
+async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
+    """Yield a session, committing on success and rolling back on exception.
+
+    Usage:
+        async with get_async_session() as session:
+            await set_rls_context(session, org_id)
+            result = await session.execute(...)
+    """
+    if _session_factory is None:
+        raise RuntimeError("Database not initialised. Call init_db() first.")
+    async with _session_factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise

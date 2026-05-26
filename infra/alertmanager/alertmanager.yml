@@ -1,0 +1,106 @@
+# alertmanager.yml — PyCore Social Hub Alertmanager configuration
+#
+# Wires all Prometheus alert rules to PagerDuty (critical) and a catch-all
+# webhook (warning). Routing is evaluated top-to-bottom; the first match wins.
+#
+# Required environment variable:
+#   PAGERDUTY_INTEGRATION_KEY — set in Alertmanager's environment (or via
+#   infra/k8s/alertmanager-secret.yaml). NEVER hardcode the key here.
+#
+# Testing:
+#   amtool check-config alertmanager.yml
+#   amtool alert add alertname=TestAlert severity=critical
+#
+# Reference: https://prometheus.io/docs/alerting/latest/configuration/
+
+global:
+  # How long to wait before re-sending a resolved notification.
+  resolve_timeout: 5m
+
+  # PagerDuty integration endpoint (v2 Events API).
+  pagerduty_url: "https://events.pagerduty.com/v2/enqueue"
+
+# ── Templates ─────────────────────────────────────────────────────────────────
+# templates:
+#   - '/etc/alertmanager/templates/*.tmpl'
+
+# ── Inhibition rules ──────────────────────────────────────────────────────────
+# Suppress warning-level alerts when a critical alert for the same system fires.
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal:
+      - alertname
+
+# ── Receivers ─────────────────────────────────────────────────────────────────
+receivers:
+
+  - name: "pagerduty-critical"
+    pagerduty_configs:
+      - routing_key: "${PAGERDUTY_INTEGRATION_KEY}"
+        send_resolved: true
+        # Severity mapping: Alertmanager severity → PagerDuty severity
+        severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}warning{{ end }}'
+        description: >-
+          [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}
+          — {{ .CommonAnnotations.summary }}
+        details:
+          runbook: "{{ .CommonAnnotations.runbook_url }}"
+          description: "{{ .CommonAnnotations.description }}"
+          firing_count: '{{ len .Alerts.Firing }}'
+
+  - name: "warning-slack"
+    # Replace with a real Slack webhook URL in production.
+    # For now this receiver absorbs warning-level alerts without routing
+    # to PagerDuty — avoids paging on-call for non-critical conditions.
+    webhook_configs:
+      - url: "${SLACK_WEBHOOK_URL:-http://localhost:9999/noop}"
+        send_resolved: true
+        title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+        text: '{{ .CommonAnnotations.summary }}'
+
+  - name: "null"
+    # Catch-all that silently drops alerts. Should only be used for
+    # alerts that are expected and not actionable.
+
+# ── Route tree ────────────────────────────────────────────────────────────────
+route:
+  # Default receiver for anything not matched below.
+  receiver: "warning-slack"
+
+  # Group alerts by name so each firing alert gets its own notification.
+  group_by:
+    - alertname
+    - connector
+    - org_id
+
+  # Wait 30 s before sending the first notification so that related alerts
+  # can be grouped together.
+  group_wait: 30s
+
+  # Wait 5 m before sending a notification about new alerts that are added
+  # to an already firing alert group.
+  group_interval: 5m
+
+  # Wait 4 h before re-sending a notification for an alert that is still firing.
+  # This prevents alert fatigue while ensuring on-call engineers are reminded.
+  repeat_interval: 4h
+
+  routes:
+    # ── Critical alerts → PagerDuty ─────────────────────────────────────────
+    - matchers:
+        - severity="critical"
+      receiver: "pagerduty-critical"
+      group_wait: 30s
+      repeat_interval: 4h
+      continue: false   # stop routing after first match
+
+    # ── Warning alerts → Slack (or noop if not configured) ──────────────────
+    - matchers:
+        - severity="warning"
+      receiver: "warning-slack"
+      group_wait: 30s
+      repeat_interval: 4h
+      continue: false

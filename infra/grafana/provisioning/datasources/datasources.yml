@@ -1,0 +1,53 @@
+# Grafana datasource provisioning — PyCore Social Hub
+# Grafana loads this file at startup; datasources are created/updated automatically.
+# Do NOT check real credentials into this file — use Grafana Secrets or env vars.
+
+apiVersion: 1
+
+datasources:
+
+  # ── Prometheus ─────────────────────────────────────────────────────────────
+  - name:   Prometheus
+    type:   prometheus
+    uid:    prometheus
+    access: proxy
+    url:    http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval:          "15s"
+      queryTimeout:          "60s"
+      httpMethod:            "POST"
+      incrementalQuerying:   true
+      exemplarTraceIdDestinations:
+        # Link Prometheus exemplars to Jaeger traces.
+        - name:          trace_id
+          datasourceUid: jaeger
+
+  # ── Loki ───────────────────────────────────────────────────────────────────
+  - name:   Loki
+    type:   loki
+    uid:    loki
+    access: proxy
+    url:    http://loki:3100
+    jsonData:
+      maxLines:        1000
+      derivedFields:
+        # Detect trace_id in log lines and add a link to Jaeger.
+        - matcherRegex:  '"trace_id":"([a-f0-9]{32})"'
+          name:          TraceID
+          url:           "$${__value.raw}"
+          datasourceUid: jaeger
+
+  # ── Jaeger ─────────────────────────────────────────────────────────────────
+  - name:   Jaeger
+    type:   jaeger
+    uid:    jaeger
+    access: proxy
+    url:    http://jaeger:16686
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki
+        filterByTraceID: true
+        filterBySpanID:  false
+        customQuery:     true
+        query: '{service="${__span.tags["service.name"]}"} | json | trace_id="${__trace.traceId}"'

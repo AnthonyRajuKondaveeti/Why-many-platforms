@@ -1,0 +1,21 @@
+name: Deploy to Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image tag to deploy"
+        required: true
+
+jobs:
+  deploy-prod:
+    runs-on: ubuntu-latest
+    environment: production  # requires manual approval
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rolling deploy to production
+        run: |
+          kubectl set image deployment/social-api social-api=$ECR_REGISTRY/pycore-social-api:${{ inputs.image_tag }} -n pycore-prod
+          kubectl rollout status deployment/social-api -n pycore-prod
+      - name: Smoke test
+        run: curl -f https://api.pycore.io/api/v1/health || kubectl rollout undo deployment/social-api -n pycore-prod

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: social-webhook-config
+  namespace: pycore
+data:
+  LOG_LEVEL: "INFO"
+  OTEL_ENDPOINT: "http://otel-collector:4317"

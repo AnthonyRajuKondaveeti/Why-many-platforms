@@ -1,0 +1,25 @@
+name: Load Tests (Nightly)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"  # 2am UTC nightly
+  workflow_dispatch:
+
+jobs:
+  load-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install k6
+        run: |
+          wget https://github.com/grafana/k6/releases/download/v0.53.0/k6-v0.53.0-linux-amd64.tar.gz
+          tar -xzf k6-v0.53.0-linux-amd64.tar.gz
+          sudo cp k6-v0.53.0-linux-amd64/k6 /usr/local/bin/
+      - name: Run webhook load test
+        run: k6 run tests/load/webhook_load_test.js
+        env:
+          BASE_URL: ${{ secrets.STAGING_BASE_URL }}
+      - name: Run inbox load test
+        run: k6 run tests/load/inbox_load_test.js
+        env:
+          BASE_URL: ${{ secrets.STAGING_BASE_URL }}

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+  push:  # every branch, every push
+
+jobs:
+  lint-and-type:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-lint-${{ hashFiles('pyproject.toml') }}
+
+      - name: Install lint tools
+        run: pip install ruff mypy pydantic pydantic-settings pydantic_settings
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Mypy type check
+        run: mypy services/ shared/ --ignore-missing-imports
+
+      - name: EventBus import guard
+        run: python scripts/check_eventbus_imports.py
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: lint-and-type   # fail fast: skip tests if lint fails
+    strategy:
+      fail-fast: true      # cancel remaining matrix jobs on first failure
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: pycore_test
+          POSTGRES_USER: pycore
+          POSTGRES_PASSWORD: pycore_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          # requirements.txt is the lockfile; fall back to pyproject.toml hash
+          # when the lockfile does not exist yet (bootstrap run).
+          key: pip-test-${{ hashFiles('requirements.txt', 'pyproject.toml') }}
+          restore-keys: |
+            pip-test-
+
+      - name: Install from lockfile (reproducible)
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+      - name: Install project (editable + dev extras)
+        run: pip install -e ".[dev]"
+
+      - name: Run tests
+        run: pytest tests/ -v --cov=services --cov=shared --cov-report=xml -x
+        env:
+          DATABASE_URL: postgresql+asyncpg://pycore:pycore_test@localhost:5432/pycore_test
+          REDIS_URL: redis://localhost:6379/0
+          EVENT_BUS_URL: redis://localhost:6379/1

@@ -1,0 +1,70 @@
+# Prometheus scrape configuration — PyCore Social Hub
+#
+# Scrapes /metrics from every service every 15 seconds.
+# Alert rules are loaded from alerts.yml.
+#
+# Port conventions:
+#   social-api       8000
+#   social-webhook   8001
+#   celery-workers   9090 (prometheus_client.start_http_server thread)
+
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  scrape_timeout:      10s
+
+  external_labels:
+    cluster: "pycore-local"
+    env:     "development"
+
+# ── Alert rules ───────────────────────────────────────────────────────────────
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# ── Alertmanager (optional — wire to PagerDuty in production) ─────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "alertmanager:9093"
+
+# ── Scrape configs ─────────────────────────────────────────────────────────────
+scrape_configs:
+
+  # Prometheus self-monitoring
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # FastAPI social-api
+  - job_name: social-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["social-api:8000"]
+    relabel_configs:
+      - target_label: service
+        replacement: social-api
+
+  # FastAPI social-webhook
+  - job_name: social-webhook
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["social-webhook:8001"]
+    relabel_configs:
+      - target_label: service
+        replacement: social-webhook
+
+  # Celery workers — expose a tiny Prometheus HTTP server via
+  # prometheus_client.start_http_server(9090) in the worker entrypoint.
+  - job_name: celery-workers
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["celery-worker:9090"]
+    relabel_configs:
+      - target_label: service
+        replacement: celery-workers
+
+  # Node exporter (host metrics) — optional, add if deployed
+  # - job_name: node
+  #   static_configs:
+  #     - targets: ["node-exporter:9100"]
