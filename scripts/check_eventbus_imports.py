@@ -35,6 +35,7 @@ SCAN_DIRS = ["services", "workers", "shared"]
 EXCLUDE_DIRS = [
     Path("shared") / "eventbus",
     Path("shared") / "core" / "eventbus",
+    Path("services") / "social-api",   # hyphenated legacy dir, not a Python package
 ]
 
 # Allow-list for infrastructure files that have a documented, intentional need to
@@ -45,7 +46,13 @@ ALLOWED_DIRECT_REDIS_FILES: dict[Path, str] = {
         "Distributed token-bucket rate limiter backed by a Redis Lua eval. "
         "Uses Redis for atomic HMGET/HMSET operations, not for event streaming.",
     Path("shared") / "db" / "health.py":
-        "DB health check helper — may need a Redis ping helper in future phases.",
+        "DB health check helper — needs Redis ping for readiness probe.",
+    Path("services") / "social_api" / "main.py":
+        "FastAPI lifespan — creates the app-level Redis connection pool at startup. "
+        "Infrastructure wiring, not event streaming.",
+    Path("workers") / "tasks" / "token.py":
+        "Token refresh worker — uses Redis for distributed locking (SET NX EX). "
+        "Not event streaming; lock semantics require direct Redis access.",
 }
 
 # Patterns that indicate a direct Redis or Kafka import.
@@ -144,10 +151,13 @@ def main() -> int:
 
             for line_number, line in violations:
                 total_violations += 1
+                print(format_violation(py_file, line_number, line))  # noqa: T201
 
     if total_violations > 0:
+        print(f"\n{total_violations} violation(s) found across {scanned_files} files.")  # noqa: T201
         return 1
 
+    print(f"OK — no violations in {scanned_files} files.")  # noqa: T201
     return 0
 
 
