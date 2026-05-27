@@ -53,6 +53,15 @@ ALLOWED_DIRECT_REDIS_FILES: dict[Path, str] = {
     Path("workers") / "tasks" / "token.py":
         "Token refresh worker — uses Redis for distributed locking (SET NX EX). "
         "Not event streaming; lock semantics require direct Redis access.",
+    Path("services") / "social_webhook" / "main.py":
+        "FastAPI lifespan — creates the app-level Redis connection pool at startup. "
+        "Infrastructure wiring, not event streaming.",
+    Path("services") / "social_webhook" / "validators" / "dedup.py":
+        "Webhook dedup — atomic SET NX EX per message_id. "
+        "Not event streaming; dedup semantics require direct Redis access.",
+    Path("services") / "social_webhook" / "routers" / "meta.py":
+        "Webhook fallback path — Redis client passed in from app.state for dedup. "
+        "Direct import needed for type annotation only.",
 }
 
 # Patterns that indicate a direct Redis or Kafka import.
