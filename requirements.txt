@@ -4,6 +4,8 @@
 #
 #    pip-compile --no-emit-index-url --output-file=requirements.txt --strip-extras pyproject.toml
 #
+alembic==1.13.0
+    # via pycore-social-hub (pyproject.toml)
 amqp==5.3.1
     # via kombu
 annotated-doc==0.0.4
