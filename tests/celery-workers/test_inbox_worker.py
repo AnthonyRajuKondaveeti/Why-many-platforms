@@ -435,15 +435,6 @@ class TestDBConnectionError:
         )
         mock_session.rollback = AsyncMock(return_value=None)
 
-        with (
-            _patch_init_db(),
-            _patch_set_rls(),
-            _patch_session(mock_session),
-        ):
-            with pytest.raises(Exception):  # noqa: B017
-                pass  # just verify below via direct mock below
-
-        # Use a direct approach: mock self.retry on the task instance
         mock_retry = MagicMock(side_effect=Exception("retry called"))
 
         with (
