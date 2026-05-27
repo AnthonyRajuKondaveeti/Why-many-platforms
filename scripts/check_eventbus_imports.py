@@ -62,6 +62,9 @@ ALLOWED_DIRECT_REDIS_FILES: dict[Path, str] = {
     Path("services") / "social_webhook" / "routers" / "meta.py":
         "Webhook fallback path — Redis client passed in from app.state for dedup. "
         "Direct import needed for type annotation only.",
+    Path("workers") / "consumers" / "inbox_consumer.py":
+        "EventBus consumer loop — uses Redis client for type annotation of the "
+        "connection passed from app state. Not event streaming.",
 }
 
 # Patterns that indicate a direct Redis or Kafka import.
