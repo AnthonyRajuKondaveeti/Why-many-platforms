@@ -65,6 +65,10 @@ ALLOWED_DIRECT_REDIS_FILES: dict[Path, str] = {
     Path("workers") / "consumers" / "inbox_consumer.py":
         "EventBus consumer loop — uses Redis client for type annotation of the "
         "connection passed from app state. Not event streaming.",
+    Path("services") / "ws_server" / "main.py":
+        "Creates AsyncRedisManager for Socket.IO horizontal scaling — not event streaming. "
+        "The Redis pub/sub channel routes emits across ws-server replicas via the "
+        "socketio.AsyncRedisManager adapter; this is not EventBus stream consumption.",
 }
 
 # Patterns that indicate a direct Redis or Kafka import.

@@ -113,6 +113,18 @@ CIRCUIT_BREAKER_STATE = Gauge(
     labelnames=["connector", "org_id"],
 )
 
+WS_CONNECTED_SESSIONS = Gauge(
+    "ws_connected_sessions",
+    "Current Socket.IO sessions connected",
+    ["org_id"],
+)
+
+WS_MESSAGES_PUSHED_TOTAL = Counter(
+    "ws_messages_pushed_total",
+    "Total WebSocket messages pushed to clients",
+    ["org_id", "event_type"],
+)
+
 
 # ── FastAPI ASGI middleware ────────────────────────────────────────────────────
 
