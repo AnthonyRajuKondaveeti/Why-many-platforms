@@ -60,6 +60,18 @@ BEAT_SCHEDULE: dict[str, dict] = {
             "expires": 3.5 * 60 * 60,  # 3.5 h — drop if still queued at next run
         },
     },
+    # Drain the webhook_buffer table when Redis is available.
+    # Fired every 60 s; the recovery worker bails early if Redis is still down.
+    # expires=55 discards the task if it is not consumed before the next beat
+    # tick fires, preventing a queue build-up when the inbox worker is slow.
+    "process-webhook-buffer": {
+        "task": "workers.tasks.webhook_recovery.process_webhook_buffer",
+        "schedule": 60.0,  # every 60 seconds
+        "options": {
+            "queue": "inbox_queue",
+            "expires": 55,  # discard if not consumed before next beat fires
+        },
+    },
 }
 
 # Register the beat schedule on the Celery app instance.

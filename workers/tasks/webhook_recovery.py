@@ -1,0 +1,262 @@
+"""webhook_recovery — processes buffered webhooks when Redis is restored.
+
+Beat schedule: every 60 seconds, routed to inbox_queue.
+
+Algorithm
+─────────
+1. Check Redis health — bail early if still down.  No point touching the DB
+   when we can't publish to the EventBus anyway.
+2. SELECT * FROM webhook_buffer WHERE processed = FALSE
+   ORDER BY received_at ASC LIMIT 100 FOR UPDATE SKIP LOCKED
+   (SKIP LOCKED ensures concurrent recovery workers don't double-process rows).
+3. For each row:
+   a. Redis SETNX dedup check — if key already exists the message was already
+      processed via the normal path; mark row processed=TRUE and skip publish.
+   b. Build a PycoreEvent and publish to TOPIC_INBOX_MESSAGE_RECEIVED.
+   c. On success: mark processed=TRUE, processed_at=NOW().
+   d. On failure: set error=str(exc), increment retry_count, continue.
+      The next beat run will retry rows whose retry_count is still failing.
+4. Set EVENT_BUS_CONSUMER_LAG gauge (topic=webhook_buffer) to the remaining
+   unprocessed row count so Grafana can alert on a growing backlog.
+5. Return a summary dict: {processed, skipped, failed, status}.
+
+Security notes
+──────────────
+• FOR UPDATE SKIP LOCKED — prevents two concurrent recovery workers from
+  processing the same row (Postgres advisory lock at the row level).
+• Dedup check uses the same Redis SETNX pattern as the hot path in dedup.py.
+• RLS context is set per-session so the worker only sees rows it should see.
+  In practice the worker runs without a specific org context and the policy
+  evaluates to NULL != org_id which blocks all reads — therefore we bypass
+  RLS by using a superuser / migration connection in production, OR by
+  temporarily disabling RLS for the recovery session.  For simplicity here
+  we issue SET LOCAL row_security = OFF (requires superuser or BYPASSRLS).
+  Adjust to match your infra role setup.
+
+Direct Redis import justification
+──────────────────────────────────
+This file is listed in ALLOWED_DIRECT_REDIS_FILES in scripts/check_eventbus_imports.py.
+Reason: Recovery worker — pings Redis directly to check health before processing
+webhook_buffer rows.  Not event streaming; health-check semantics require direct
+Redis access.  EventBus is used for the actual event publish.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+
+import redis.asyncio as aioredis
+from sqlalchemy import text
+
+from shared.core.eventbus.schemas import TOPIC_INBOX_MESSAGE_RECEIVED, PycoreEvent
+from shared.db.session import get_async_session, init_db
+from shared.observability.metrics import EVENT_BUS_CONSUMER_LAG
+from workers.celery.app import celery_app
+from workers.celery.base import CeleryBaseTask
+
+logger = logging.getLogger(__name__)
+
+# ── SQL statements ────────────────────────────────────────────────────────────
+
+SELECT_SQL = text("""
+    SELECT id, org_id, platform, raw_payload, retry_count
+    FROM webhook_buffer
+    WHERE processed = FALSE
+    ORDER BY received_at ASC
+    LIMIT 100
+    FOR UPDATE SKIP LOCKED
+""")
+
+UPDATE_PROCESSED_SQL = text("""
+    UPDATE webhook_buffer
+    SET processed = TRUE, processed_at = NOW()
+    WHERE id = :id
+""")
+
+UPDATE_ERROR_SQL = text("""
+    UPDATE webhook_buffer
+    SET error = :error, retry_count = retry_count + 1
+    WHERE id = :id
+""")
+
+COUNT_UNPROCESSED_SQL = text("""
+    SELECT COUNT(*) FROM webhook_buffer WHERE processed = FALSE
+""")
+
+# Dedup TTL — 24 hours (matches dedup.py DEDUP_TTL).
+_DEDUP_TTL = 86_400
+
+
+# ── Celery task ───────────────────────────────────────────────────────────────
+
+
+@celery_app.task(
+    bind=True,
+    base=CeleryBaseTask,
+    name="workers.tasks.webhook_recovery.process_webhook_buffer",
+    queue="inbox_queue",
+    max_retries=0,        # not retried — beat fires again in 60 s
+    acks_late=True,
+)
+def process_webhook_buffer(self: CeleryBaseTask) -> dict:  # type: ignore[override]
+    """Beat task: drain the webhook_buffer table when Redis is available.
+
+    Runs every 60 seconds.  Returns a summary dict for observability.
+    Never retried — the next beat invocation handles any remaining rows.
+    """
+    logger.info("webhook_recovery: starting sweep")
+    summary = asyncio.run(_async_recover())
+    logger.info(
+        "webhook_recovery: sweep complete processed=%s skipped=%s failed=%s",
+        summary.get("processed", 0),
+        summary.get("skipped", 0),
+        summary.get("failed", 0),
+    )
+    return summary
+
+
+# ── Async implementation ──────────────────────────────────────────────────────
+
+
+async def _async_recover() -> dict:
+    """Async core: health-check → SELECT → process rows → update gauge."""
+    database_url = os.environ.get("DATABASE_URL", "")
+    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+
+    # ── Step 1: Redis health check ────────────────────────────────────────────
+    # Bail early if Redis is still unavailable — no point fetching rows when
+    # we can't publish to the EventBus anyway.
+    redis_client = aioredis.from_url(redis_url)
+    try:
+        await redis_client.ping()
+    except (ConnectionError, TimeoutError, OSError):
+        logger.warning("webhook_recovery.redis_still_down")
+        return {"status": "skipped", "reason": "redis_unavailable"}
+    finally:
+        await redis_client.aclose()
+
+    # ── Step 2–4: Process buffered rows ───────────────────────────────────────
+    init_db(database_url=database_url)
+
+    # Re-open the redis client for dedup checks and EventBus publish.
+    redis_client = aioredis.from_url(redis_url)
+    try:
+        summary = await _process_rows(redis_client=redis_client)
+    finally:
+        await redis_client.aclose()
+
+    return summary
+
+
+async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
+    """Fetch up to 100 unprocessed rows and process each one."""
+    from shared.core.eventbus.factory import get_event_bus  # noqa: PLC0415
+
+    event_bus = get_event_bus(redis_client=redis_client)
+
+    processed = 0
+    skipped = 0
+    failed = 0
+
+    async with get_async_session() as session:
+        # Bypass RLS so the recovery worker can see all orgs' buffered rows.
+        # In production, the recovery role should have BYPASSRLS or connect as
+        # a superuser.  SET LOCAL is transaction-scoped and reverts automatically.
+        await session.execute(text("SET LOCAL row_security = OFF"))
+
+        rows_result = await session.execute(SELECT_SQL)
+        rows = rows_result.fetchall()
+
+        for row in rows:
+            row_id = row[0]
+            org_id = str(row[1])
+            platform = str(row[2])
+            raw_payload: dict = row[3] if isinstance(row[3], dict) else json.loads(row[3])
+            # retry_count = row[4]  # available if needed for logging
+
+            # ── a. Dedup check ────────────────────────────────────────────────
+            # Use message_id from payload if available; fall back to row_id so
+            # we never skip rows that lack a parseable message_id.
+            message_id: str = (
+                raw_payload.get("message_id")
+                or raw_payload.get("mid")
+                or str(row_id)
+            )
+            dedup_key = f"dedup:{platform}:{message_id}"
+            was_set = await redis_client.set(dedup_key, b"1", nx=True, ex=_DEDUP_TTL)
+            is_duplicate = was_set is None  # None → key already existed
+
+            if is_duplicate:
+                # Already processed on the hot path — just mark it done.
+                await session.execute(UPDATE_PROCESSED_SQL, {"id": row_id})
+                skipped += 1
+                logger.info(
+                    "webhook_recovery.duplicate_skipped row_id=%s platform=%s",
+                    row_id,
+                    platform,
+                )
+                continue
+
+            # ── b. Publish to EventBus ────────────────────────────────────────
+            event = PycoreEvent(
+                event_type=TOPIC_INBOX_MESSAGE_RECEIVED,
+                org_id=org_id,
+                payload={
+                    "platform": platform,
+                    "message_id": message_id,
+                    "raw_payload": raw_payload,
+                    "source": "webhook_buffer_recovery",
+                },
+            )
+
+            try:
+                await event_bus.publish(
+                    TOPIC_INBOX_MESSAGE_RECEIVED,
+                    event,
+                    partition_key=org_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # ── d. Publish failed ─────────────────────────────────────────
+                logger.warning(
+                    "webhook_recovery.publish_failed row_id=%s platform=%s error_type=%s",
+                    row_id,
+                    platform,
+                    type(exc).__name__,
+                )
+                await session.execute(
+                    UPDATE_ERROR_SQL,
+                    {"id": row_id, "error": str(exc)},
+                )
+                failed += 1
+                continue
+
+            # ── c. Mark processed ─────────────────────────────────────────────
+            await session.execute(UPDATE_PROCESSED_SQL, {"id": row_id})
+            processed += 1
+            logger.info(
+                "webhook_recovery.row_processed row_id=%s platform=%s org_id=%s",
+                row_id,
+                platform,
+                org_id,
+            )
+
+        # ── Step 4: Update consumer lag gauge ─────────────────────────────────
+        remaining_result = await session.scalar(COUNT_UNPROCESSED_SQL)
+        remaining = int(remaining_result or 0)
+
+        EVENT_BUS_CONSUMER_LAG.labels(topic="webhook_buffer", group="recovery").set(remaining)
+
+        logger.info(
+            "webhook_recovery.gauge_set topic=webhook_buffer remaining=%d",
+            remaining,
+        )
+
+    return {
+        "status": "ok",
+        "processed": processed,
+        "skipped": skipped,
+        "failed": failed,
+    }

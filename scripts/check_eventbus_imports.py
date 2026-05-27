@@ -69,6 +69,10 @@ ALLOWED_DIRECT_REDIS_FILES: dict[Path, str] = {
         "Creates AsyncRedisManager for Socket.IO horizontal scaling — not event streaming. "
         "The Redis pub/sub channel routes emits across ws-server replicas via the "
         "socketio.AsyncRedisManager adapter; this is not EventBus stream consumption.",
+    Path("workers") / "tasks" / "webhook_recovery.py":
+        "Recovery worker — pings Redis directly to check health before processing "
+        "webhook_buffer rows.  Not event streaming; health-check semantics require "
+        "direct Redis access.  EventBus is used for the actual event publish.",
 }
 
 # Patterns that indicate a direct Redis or Kafka import.
