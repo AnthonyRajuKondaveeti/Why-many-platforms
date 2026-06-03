@@ -142,10 +142,11 @@ async def test_consume_roundtrip():
     event = make_event()
 
     stream_key = f"{TOPIC}:{ORG_ID}"
-    await bus.publish(TOPIC, event)
-
-    # Create the consumer group so XREADGROUP works.
+    # Create the group BEFORE publishing — matches production order (group is
+    # created at service startup) and avoids the id="$" cursor skipping
+    # messages that already exist in the stream.
     await bus._ensure_group(stream_key, bus._group)
+    await bus.publish(TOPIC, event)
 
     received: list[PycoreEvent] = []
 
@@ -181,8 +182,8 @@ async def test_dead_letter_after_max_retries():
     max_retries = 2
 
     stream_key = f"{TOPIC}:{ORG_ID}"
-    await bus.publish(TOPIC, event)
     await bus._ensure_group(stream_key, bus._group)
+    await bus.publish(TOPIC, event)
 
     entries = await _read_new(bus, stream_key)
     assert len(entries) == 1
@@ -234,8 +235,8 @@ async def test_successful_handler_acks_message():
     event = make_event()
 
     stream_key = f"{TOPIC}:{ORG_ID}"
-    await bus.publish(TOPIC, event)
     await bus._ensure_group(stream_key, bus._group)
+    await bus.publish(TOPIC, event)
 
     entries = await _read_new(bus, stream_key)
     assert len(entries) == 1
