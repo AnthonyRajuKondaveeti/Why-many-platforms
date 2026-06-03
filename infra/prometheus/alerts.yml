@@ -125,6 +125,31 @@ groups:
             All publish and inbox-fetch operations are failing for this tenant.
           runbook: "https://docs.internal/runbooks/circuit-breaker"
 
+  - name: pycore-inbox
+    interval: 30s
+    rules:
+
+      # ── Webhook buffer depth ───────────────────────────────────────────────
+      # Fires when the webhook_buffer table has more than 100 unprocessed rows
+      # for 5 minutes, indicating the recovery worker is falling behind.
+      # This table is only populated when Redis is unavailable — a non-zero
+      # depth that persists means either Redis has not recovered or the drain
+      # worker is not running.
+      - alert: WebhookBufferDepthWarning
+        expr: webhook_buffer_unprocessed_total > 100
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Webhook buffer depth above 100 unprocessed rows"
+          description: >
+            The webhook_buffer table has {{ $value }} unprocessed rows and has
+            been above threshold for 5 minutes. Redis may still be unavailable
+            or the drain worker (drain_webhook_buffer beat task) may not be
+            running. Check Redis connectivity and Celery beat health.
+          runbook: "https://docs.internal/runbooks/webhook-buffer-depth"
+
   - name: pycore-celery
     interval: 30s
     rules:
