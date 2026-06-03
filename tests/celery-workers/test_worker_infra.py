@@ -323,7 +323,7 @@ class TestHealthEndpoints:
         # Minimal FastAPI app — just the health router.
         app = FastAPI()
         app.include_router(router)
-        return httpx.AsyncClient(app=app, base_url="http://test")
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
     @pytest.mark.asyncio
     async def test_liveness_always_200(self, api_client: Any) -> None:
@@ -363,7 +363,7 @@ class TestHealthEndpoints:
                     return_value={"ok": True, "latency_ms": 0.5},
                 ):
                     async with httpx.AsyncClient(
-                        app=app, base_url="http://test"
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
                     ) as client:
                         response = await client.get("/health/ready")
 
@@ -397,7 +397,7 @@ class TestHealthEndpoints:
                     return_value={"ok": True, "latency_ms": 0.8},
                 ):
                     async with httpx.AsyncClient(
-                        app=app, base_url="http://test"
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
                     ) as client:
                         response = await client.get("/health/ready")
 
@@ -448,7 +448,7 @@ class TestHealthEndpoints:
                     ):
                         t0 = time.perf_counter()
                         async with httpx.AsyncClient(
-                            app=app, base_url="http://test"
+                            transport=httpx.ASGITransport(app=app), base_url="http://test"
                         ) as client:
                             response = await client.get("/health/ready")
                         elapsed = time.perf_counter() - t0
