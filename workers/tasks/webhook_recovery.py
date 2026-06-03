@@ -51,6 +51,7 @@ import os
 import redis.asyncio as aioredis
 from sqlalchemy import text
 
+from shared.core.eventbus.factory import get_event_bus
 from shared.core.eventbus.schemas import TOPIC_INBOX_MESSAGE_RECEIVED, PycoreEvent
 from shared.db.session import get_async_session, init_db
 from shared.observability.metrics import EVENT_BUS_CONSUMER_LAG
@@ -153,8 +154,6 @@ async def _async_recover() -> dict:
 
 async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
     """Fetch up to 100 unprocessed rows and process each one."""
-    from shared.core.eventbus.factory import get_event_bus  # noqa: PLC0415
-
     event_bus = get_event_bus(redis_client=redis_client)
 
     processed = 0

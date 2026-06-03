@@ -401,17 +401,17 @@ async def test_concurrent_workers_skip_locked(mock_event_bus_local):
     async def rotating_session_ctx():
         yield next(session_iter)
 
-    healthy_redis_a = AsyncMock()
-    healthy_redis_a.ping = AsyncMock(return_value=True)
-    healthy_redis_a.set = AsyncMock(return_value=True)
-    healthy_redis_a.aclose = AsyncMock(return_value=None)
+    # _async_recover calls aioredis.from_url twice per invocation:
+    # once for the health-check ping and once for dedup/publish.
+    # With 2 concurrent workers that's 4 calls total — supply 4 mocks.
+    def _make_healthy_redis():
+        client = AsyncMock()
+        client.ping = AsyncMock(return_value=True)
+        client.set = AsyncMock(return_value=True)
+        client.aclose = AsyncMock(return_value=None)
+        return client
 
-    healthy_redis_b = AsyncMock()
-    healthy_redis_b.ping = AsyncMock(return_value=True)
-    healthy_redis_b.set = AsyncMock(return_value=True)
-    healthy_redis_b.aclose = AsyncMock(return_value=None)
-
-    redis_iter = iter([healthy_redis_a, healthy_redis_b])
+    redis_iter = iter([_make_healthy_redis() for _ in range(4)])
 
     def from_url_rotating(url):
         return next(redis_iter)
