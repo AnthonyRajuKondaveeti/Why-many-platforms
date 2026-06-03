@@ -158,7 +158,8 @@ class TestTraceIdHeader:
         tracer = trace.get_tracer("test")
 
         with tracer.start_as_current_span("test-span"):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+            transport = httpx.ASGITransport(app=test_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 response = await client.get("/ping")
 
         assert "x-trace-id" in response.headers, (
@@ -179,7 +180,8 @@ class TestTraceIdHeader:
         # Use the default NOOP provider (no active span).
         trace.set_tracer_provider(trace.ProxyTracerProvider())
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        transport = httpx.ASGITransport(app=test_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get("/ping")
 
         # Header should be absent (no valid span context).
@@ -228,7 +230,8 @@ class TestPrometheusMetrics:
 
         import httpx
         async def _make_request():
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
                 await c.get("/test-endpoint")
 
         asyncio.get_event_loop().run_until_complete(_make_request())
