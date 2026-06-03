@@ -12,6 +12,7 @@ TestLoggingConfig      — configure_logging() sets up JSON output correctly
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -372,17 +373,14 @@ class TestAlertRules:
 
     def test_promtool_validates_rules(self) -> None:
         """If promtool is installed, validate rules with the real tool."""
+        if shutil.which("promtool") is None:
+            pytest.skip("promtool not installed")
+
         result = subprocess.run(
             ["promtool", "check", "rules", str(_ALERTS_FILE)],
             capture_output=True,
             text=True,
         )
-        if result.returncode != 0 and (
-            "not found" in result.stderr.lower()
-            or "no such file" in result.stderr.lower()
-            or result.returncode == 127  # command not found
-        ):
-            pytest.skip("promtool not installed — skipping promtool validation")
 
         assert result.returncode == 0, (
             f"promtool check rules failed:\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}"
