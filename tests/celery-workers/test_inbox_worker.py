@@ -423,12 +423,17 @@ class TestDuplicateMessage:
 class TestDBConnectionError:
     """OperationalError causes retry; AI task must not be dispatched."""
 
-    @pytest.mark.asyncio
-    async def test_operational_error_triggers_retry(self, celery_app: Any) -> None:
-        """process_inbox_message must call self.retry() on OperationalError."""
+    def test_operational_error_triggers_retry(self, celery_app: Any) -> None:
+        """process_inbox_message must call self.retry() on OperationalError.
+
+        This test is intentionally synchronous: process_inbox_message.run()
+        calls asyncio.run() internally, which requires a non-running event loop.
+        pytest-asyncio would create a conflicting loop if this were async.
+        push_request() supplies a real Celery Context so self.request.retries
+        is readable without patching the read-only property descriptor.
+        """
         from workers.tasks.inbox import process_inbox_message
 
-        # Session whose execute() raises OperationalError
         mock_session = AsyncMock()
         mock_session.execute = AsyncMock(
             side_effect=OperationalError("connection refused", None, None)
@@ -437,21 +442,22 @@ class TestDBConnectionError:
 
         mock_retry = MagicMock(side_effect=Exception("retry called"))
 
-        with (
-            _patch_init_db(),
-            _patch_set_rls(),
-            _patch_session(mock_session),
-            patch.object(process_inbox_message, "retry", mock_retry),
-            patch.object(process_inbox_message, "request") as mock_req,
-        ):
-            mock_req.retries = 0
-            with pytest.raises(Exception, match="retry called"):
-                process_inbox_message.run(**_TASK_KWARGS)
+        process_inbox_message.push_request(retries=0)
+        try:
+            with (
+                _patch_init_db(),
+                _patch_set_rls(),
+                _patch_session(mock_session),
+                patch.object(process_inbox_message, "retry", mock_retry),
+            ):
+                with pytest.raises(Exception, match="retry called"):
+                    process_inbox_message.run(**_TASK_KWARGS)
+        finally:
+            process_inbox_message.pop_request()
 
         mock_retry.assert_called_once()
 
-    @pytest.mark.asyncio
-    async def test_failed_metric_incremented_on_operational_error(self) -> None:
+    def test_failed_metric_incremented_on_operational_error(self) -> None:
         """WEBHOOK_EVENTS_TOTAL must be incremented with status='failed' on DB error."""
         from shared.observability.metrics import WEBHOOK_EVENTS_TOTAL
         from workers.tasks.inbox import process_inbox_message
@@ -468,16 +474,18 @@ class TestDBConnectionError:
 
         mock_retry = MagicMock(side_effect=OperationalError("retry", None, None))
 
-        with (
-            _patch_init_db(),
-            _patch_set_rls(),
-            _patch_session(mock_session),
-            patch.object(process_inbox_message, "retry", mock_retry),
-            patch.object(process_inbox_message, "request") as mock_req,
-        ):
-            mock_req.retries = 0
-            with pytest.raises(OperationalError):
-                process_inbox_message.run(**_TASK_KWARGS)
+        process_inbox_message.push_request(retries=0)
+        try:
+            with (
+                _patch_init_db(),
+                _patch_set_rls(),
+                _patch_session(mock_session),
+                patch.object(process_inbox_message, "retry", mock_retry),
+            ):
+                with pytest.raises(OperationalError):
+                    process_inbox_message.run(**_TASK_KWARGS)
+        finally:
+            process_inbox_message.pop_request()
 
         after = WEBHOOK_EVENTS_TOTAL.labels(
             platform=_PLATFORM, status="failed"
