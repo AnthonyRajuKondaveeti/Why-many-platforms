@@ -60,7 +60,7 @@ from shared.auth.middleware import (
     get_secret_provider_dep,
 )
 from shared.auth.rbac import Permission, Role, has_permission, require_permission, role_permissions
-from shared.config.secrets import EnvProvider, SecretNotFoundError, _CacheEntry
+from shared.config.secrets import TTL_SECONDS, EnvProvider, SecretNotFoundError, _CacheEntry
 
 # ── Test app factory ──────────────────────────────────────────────────────────
 
@@ -206,13 +206,17 @@ async def test_provider_caches_result_within_ttl(monkeypatch):
 
 async def test_provider_refreshes_after_ttl_expiry():
     """A CacheEntry that has been around > TTL must report stale."""
+    import time
 
-    entry = _CacheEntry("old-value")
-    # Manually expire by backdating the fetched_at time
     entry = _CacheEntry.__new__(_CacheEntry)
     object.__setattr__(entry, "value", "old-value")
-    object.__setattr__(entry, "fetched_at", 0.0)  # epoch — definitely expired
-    assert not entry.is_fresh(), "A CacheEntry with fetched_at=0 must not be fresh"
+    # Backdate by TTL + 1 second relative to the monotonic clock so the entry
+    # is always stale regardless of system uptime. Using 0.0 (Unix epoch) is
+    # wrong here because time.monotonic() counts from an arbitrary start point
+    # (often system boot), so on a freshly started container 0.0 can appear
+    # less than TTL_SECONDS ago.
+    object.__setattr__(entry, "fetched_at", time.monotonic() - TTL_SECONDS - 1)
+    assert not entry.is_fresh(), "A CacheEntry older than TTL must not be fresh"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
