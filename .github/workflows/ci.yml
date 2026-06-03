@@ -90,5 +90,6 @@ jobs:
         run: pytest tests/ -v --cov=services --cov=shared --cov-report=xml -x
         env:
           DATABASE_URL: postgresql+asyncpg://pycore:pycore_test@localhost:5432/pycore_test
+          TEST_ADMIN_DATABASE_URL: postgresql://pycore:pycore_test@localhost:5432/pycore_test
           REDIS_URL: redis://localhost:6379/0
           EVENT_BUS_URL: redis://localhost:6379/1

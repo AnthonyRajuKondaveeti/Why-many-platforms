@@ -38,6 +38,7 @@ Environment variables
 
 import asyncio
 import os
+import urllib.parse
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -64,10 +65,31 @@ _ADMIN_URL: str = os.getenv(
 
 _TEST_DB_NAME: str = f"test_pycore_{uuid.uuid4().hex[:8]}"
 
+
+def _build_test_db_url(admin_url: str, db_name: str) -> str:
+    """Derive the test-DB async URL from the admin URL.
+
+    Replaces only the database name so that host, port, user, and password
+    are inherited from TEST_ADMIN_DATABASE_URL automatically.  This prevents
+    credential drift between the admin connection and the test engine.
+    """
+    parsed = urllib.parse.urlparse(admin_url)
+    if not parsed.username:
+        raise RuntimeError(
+            "TEST_ADMIN_DATABASE_URL is missing credentials. "
+            "Expected format: postgresql://user:password@host:port/dbname"
+        )
+    test_parsed = parsed._replace(
+        scheme="postgresql+asyncpg",
+        path=f"/{db_name}",
+    )
+    return urllib.parse.urlunparse(test_parsed)
+
+
 # Async URL — asyncpg driver, used by the test engine
 _TEST_DB_URL_ASYNC: str = (
     os.getenv("TEST_DATABASE_URL")
-    or f"postgresql+asyncpg://postgres:postgres@localhost:5432/{_TEST_DB_NAME}"
+    or _build_test_db_url(_ADMIN_URL, _TEST_DB_NAME)
 )
 
 # Sync URL — psycopg2 driver, used by Alembic (no async support in Alembic core)
