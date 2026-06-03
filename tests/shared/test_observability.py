@@ -234,7 +234,7 @@ class TestPrometheusMetrics:
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
                 await c.get("/test-endpoint")
 
-        asyncio.get_event_loop().run_until_complete(_make_request())
+        asyncio.run(_make_request())
 
         after = _count()
         assert after == before + 1, (
