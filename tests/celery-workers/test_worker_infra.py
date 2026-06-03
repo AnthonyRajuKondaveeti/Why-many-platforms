@@ -102,9 +102,9 @@ class TestNonRetryable:
         def _bad_val(self: CeleryBaseTask, *, org_id: str = "test-org") -> None:
             raise self.retry(exc=ValueError("bad input"))
 
-        with pytest.raises(ValueError):
-            _bad_val.apply(kwargs={"org_id": "test-org"})
-
+        result = _bad_val.apply(kwargs={"org_id": "test-org"})
+        assert result.failed()
+        assert isinstance(result.result, ValueError)
         # DLQ should still be published by on_failure.
         assert mock_event_bus.publish.called
 
@@ -119,9 +119,9 @@ class TestNonRetryable:
         def _bad_type(self: CeleryBaseTask, *, org_id: str = "test-org") -> None:
             raise self.retry(exc=TypeError("wrong type"))
 
-        with pytest.raises(TypeError):
-            _bad_type.apply(kwargs={"org_id": "test-org"})
-
+        result = _bad_type.apply(kwargs={"org_id": "test-org"})
+        assert result.failed()
+        assert isinstance(result.result, TypeError)
         assert mock_event_bus.publish.called
 
 
@@ -149,9 +149,8 @@ class TestDLQ:
         """on_failure must publish an event with event_type='task.dlq'."""
         task = self._make_always_fail_task(task_name="tests.celery.dlq_publish")
 
-        with pytest.raises(RuntimeError):
-            task.apply(kwargs={"org_id": "org-abc"})
-
+        result = task.apply(kwargs={"org_id": "org-abc"})
+        assert result.failed()
         assert mock_event_bus.publish.called
         call_args = mock_event_bus.publish.call_args
         # publish(topic, event, *, partition_key=...) — event is args[1]
@@ -167,9 +166,8 @@ class TestDLQ:
         task = self._make_always_fail_task(
             task_name="tests.celery.dlq_task_name_check"
         )
-        with pytest.raises(RuntimeError):
-            task.apply(kwargs={"org_id": "org-xyz"})
-
+        result = task.apply(kwargs={"org_id": "org-xyz"})
+        assert result.failed()
         event = mock_event_bus.publish.call_args.args[1]
         assert "task_name" in event.payload
         assert "tests.celery.dlq_task_name_check" in event.payload["task_name"]
@@ -181,9 +179,8 @@ class TestDLQ:
         task = self._make_always_fail_task(
             task_name="tests.celery.dlq_exc_check"
         )
-        with pytest.raises(RuntimeError):
-            task.apply(kwargs={"org_id": "org-exc"})
-
+        result = task.apply(kwargs={"org_id": "org-exc"})
+        assert result.failed()
         event = mock_event_bus.publish.call_args.args[1]
         assert event.payload.get("exception") == "RuntimeError"
 
@@ -204,12 +201,12 @@ class TestDLQ:
             raise RuntimeError("force failure")
 
         with patch(
-            "shared.core.eventbus.factory.get_event_bus",
+            "shared.eventbus.factory.get_event_bus",
             return_value=broken_bus,
         ):
             with caplog.at_level(logging.ERROR, logger="workers.celery.base"):
-                with pytest.raises(RuntimeError):
-                    _t.apply(kwargs={"org_id": "org-fallback"})
+                result = _t.apply(kwargs={"org_id": "org-fallback"})
+            assert result.failed()
 
         assert any(
             "dlq_publish_failed" in record.message
@@ -235,11 +232,11 @@ class TestDLQ:
             raise RuntimeError("pii test")
 
         with caplog.at_level(logging.DEBUG, logger="workers.celery.base"):
-            with pytest.raises(RuntimeError):
-                _t.apply(kwargs={
-                    "org_id": "org-pii",
-                    "secret_token": "super-secret-token-abc123",
-                })
+            result = _t.apply(kwargs={
+                "org_id": "org-pii",
+                "secret_token": "super-secret-token-abc123",
+            })
+        assert result.failed()
 
         for record in caplog.records:
             assert "super-secret-token-abc123" not in record.getMessage(), (
@@ -356,18 +353,19 @@ class TestHealthEndpoints:
 
         # Patch create_redis_pool to return the broken mock.
         with patch(
-            "services.social_api.routers.health_router.create_redis_pool",
+            "shared.core.eventbus.redis_config.create_redis_pool",
             return_value=broken_redis,
         ):
-            # Also patch check_postgres to avoid needing a real DB.
-            with patch(
-                "services.social_api.routers.health_router.check_postgres",
-                return_value={"ok": True, "latency_ms": 0.5},
-            ):
-                async with httpx.AsyncClient(
-                    app=app, base_url="http://test"
-                ) as client:
-                    response = await client.get("/health/ready")
+            with patch("services.social_api.routers.health_router.get_engine"):
+                # Also patch check_postgres to avoid needing a real DB.
+                with patch(
+                    "services.social_api.routers.health_router.check_postgres",
+                    return_value={"ok": True, "latency_ms": 0.5},
+                ):
+                    async with httpx.AsyncClient(
+                        app=app, base_url="http://test"
+                    ) as client:
+                        response = await client.get("/health/ready")
 
         assert response.status_code == 503
         body = response.json()
@@ -390,17 +388,18 @@ class TestHealthEndpoints:
         app.include_router(router)
 
         with patch(
-            "services.social_api.routers.health_router.create_redis_pool",
+            "shared.core.eventbus.redis_config.create_redis_pool",
             return_value=mock_redis,
         ):
-            with patch(
-                "services.social_api.routers.health_router.check_postgres",
-                return_value={"ok": True, "latency_ms": 0.8},
-            ):
-                async with httpx.AsyncClient(
-                    app=app, base_url="http://test"
-                ) as client:
-                    response = await client.get("/health/ready")
+            with patch("services.social_api.routers.health_router.get_engine"):
+                with patch(
+                    "services.social_api.routers.health_router.check_postgres",
+                    return_value={"ok": True, "latency_ms": 0.8},
+                ):
+                    async with httpx.AsyncClient(
+                        app=app, base_url="http://test"
+                    ) as client:
+                        response = await client.get("/health/ready")
 
         assert response.status_code == 200
         body = response.json()
@@ -435,23 +434,24 @@ class TestHealthEndpoints:
             return {"ok": True, "latency_ms": 100.0}
 
         with patch(
-            "services.social_api.routers.health_router.create_redis_pool",
+            "shared.core.eventbus.redis_config.create_redis_pool",
             return_value=mock_redis,
         ):
-            with patch(
-                "services.social_api.routers.health_router.check_redis",
-                side_effect=_slow_redis_check,
-            ):
+            with patch("services.social_api.routers.health_router.get_engine"):
                 with patch(
-                    "services.social_api.routers.health_router.check_postgres",
-                    side_effect=_slow_pg_check,
+                    "services.social_api.routers.health_router.check_redis",
+                    side_effect=_slow_redis_check,
                 ):
-                    t0 = time.perf_counter()
-                    async with httpx.AsyncClient(
-                        app=app, base_url="http://test"
-                    ) as client:
-                        response = await client.get("/health/ready")
-                    elapsed = time.perf_counter() - t0
+                    with patch(
+                        "services.social_api.routers.health_router.check_postgres",
+                        side_effect=_slow_pg_check,
+                    ):
+                        t0 = time.perf_counter()
+                        async with httpx.AsyncClient(
+                            app=app, base_url="http://test"
+                        ) as client:
+                            response = await client.get("/health/ready")
+                        elapsed = time.perf_counter() - t0
 
         assert response.status_code == 200
         # If concurrent: ≈ 0.1 s. If sequential: ≈ 0.2 s.

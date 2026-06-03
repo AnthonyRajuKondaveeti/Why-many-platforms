@@ -32,7 +32,7 @@ import pytest
 
 # ── Celery app fixture ────────────────────────────────────────────────────────
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="session", autouse=True)
 def celery_app():
     """Return the PyCore Celery app configured for synchronous eager execution.
 
@@ -43,8 +43,9 @@ def celery_app():
 
     _app.conf.update(
         task_always_eager=True,
-        task_eager_propagates=True,   # surface exceptions, don't swallow
-        task_store_eager_result=True, # allow result.get() in tests
+        task_eager_propagates=False,   # keep False so on_failure() runs in tests
+        task_store_eager_result=True,  # allow result.failed() / result.result in tests
+        result_backend="cache+memory://",  # no Redis required in tests
     )
     return _app
 
@@ -72,7 +73,7 @@ def mock_event_bus():
     bus.publish = AsyncMock(return_value=None)
     bus.close = AsyncMock(return_value=None)
 
-    with patch("shared.core.eventbus.factory.get_event_bus", return_value=bus):
+    with patch("shared.eventbus.factory.get_event_bus", return_value=bus):
         yield bus
 
 
