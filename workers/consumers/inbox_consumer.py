@@ -28,12 +28,40 @@ logger = get_logger(__name__)
 TOPIC = "social.inbox.message_received"
 GROUP = "inbox-workers"
 
+# Safety cap: limits the SCAN result set so a keyspace explosion (e.g. a bug
+# that creates unbounded per-org keys) cannot stall the consumer loop with
+# an O(N) scan that blocks the event loop for minutes.
+_MAX_STREAM_KEYS = 500
+
+
+async def _scan_topic_keys(redis_client, topic: str) -> list[str]:
+    """Return Redis stream keys matching {topic}:* up to _MAX_STREAM_KEYS.
+
+    ``count=100`` is a hint to Redis that controls the cursor batch size —
+    it does NOT hard-limit results, but keeps each batch small so the event
+    loop is not blocked waiting for a single huge cursor reply.
+    """
+    keys = []
+    async for key in redis_client.scan_iter(match=f"{topic}:*", count=100):
+        keys.append(key.decode() if isinstance(key, bytes) else key)
+        if len(keys) >= _MAX_STREAM_KEYS:
+            logger.warning(
+                "inbox_consumer: stream key count reached cap=%d topic=%s — "
+                "some org streams may be excluded; scale with multiple consumer instances",
+                _MAX_STREAM_KEYS, topic,
+            )
+            break
+    if not keys:
+        keys = [topic]
+    return keys
+
 
 async def run_consumer(worker_id: str = "0") -> None:
     """Run the inbox event consumer loop.
 
-    Consumes events from the Redis Stream topic TOPIC and dispatches each
-    event's payload to the Celery inbox_queue via process_inbox_message.
+    Scans Redis for all partitioned stream keys matching the topic pattern
+    (``social.inbox.message_received:*``) so that messages for every org_id
+    are consumed regardless of which partition they landed in.
 
     The XACK is sent only AFTER a successful apply_async() call.
     If apply_async() raises (e.g. broker down), the message is NOT acked
@@ -43,21 +71,25 @@ async def run_consumer(worker_id: str = "0") -> None:
         worker_id: Unique identifier for this consumer instance.
                    Use hostname + PID in production to avoid conflicts.
     """
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+
     consumer_name = f"inbox-{worker_id}"
 
     import redis.asyncio as aioredis
 
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    redis_url = os.environ.get("EVENT_BUS_URL", "redis://localhost:6379/1")
     redis_client = aioredis.from_url(redis_url, decode_responses=False)
 
     try:
-        event_bus = get_event_bus(redis_client=redis_client)
+        # Discover all partitioned stream keys for this topic.
+        stream_keys = await _scan_topic_keys(redis_client, TOPIC)
+        logger.info("inbox_consumer: starting consumer=%s streams=%s", consumer_name, stream_keys)
 
-        logger.info(
-            "inbox_consumer.started",
-            consumer=consumer_name,
-            topic=TOPIC,
+        event_bus = get_event_bus(
+            redis_client=redis_client,
             group=GROUP,
+            consumer=consumer_name,
         )
 
         async def _handle_event(event) -> None:  # type: ignore[no-untyped-def]
@@ -68,29 +100,87 @@ async def run_consumer(worker_id: str = "0") -> None:
                     queue="inbox_queue",
                 )
                 logger.info(
-                    "inbox_consumer.dispatched",
-                    event_id=event.event_id,
-                    event_type=event.event_type,
-                    org_id=event.org_id,
+                    "inbox_consumer: dispatched event_id=%s org_id=%s",
+                    event.event_id,
+                    event.org_id,
                 )
-            except Exception:
+            except Exception as exc:
                 # Do NOT ack — EventBus will redeliver on next poll.
                 logger.warning(
-                    "inbox_consumer.celery_dispatch_failed",
-                    event_id=event.event_id,
-                    consumer=consumer_name,
+                    "inbox_consumer: celery_dispatch_failed event_id=%s error=%s",
+                    event.event_id,
+                    type(exc).__name__,
                 )
                 raise  # Re-raise so subscribe() does not ACK
 
-        await event_bus.subscribe(
-            topics=[TOPIC],
-            group=GROUP,
-            consumer_name=consumer_name,
-            handler=_handle_event,
-        )
+        # Rescan loop: every 30s scan for new partitioned streams (new orgs).
+        # The subscribe task is only cancelled and restarted when the stream
+        # set actually changes — steady-state runs never cancel mid-delivery,
+        # eliminating the duplicate-dispatch window that existed when the task
+        # was blindly cancelled on every tick.
+        RESCAN_INTERVAL = 30
+        subscribe_task: asyncio.Task | None = None
+
+        while True:
+            current_keys = await _scan_topic_keys(redis_client, TOPIC)
+            streams_changed = set(current_keys) != set(stream_keys)
+            task_done = subscribe_task is None or subscribe_task.done()
+
+            if streams_changed or task_done:
+                if streams_changed:
+                    stream_keys = current_keys
+                    logger.info("inbox_consumer: stream set changed, streams=%s", stream_keys)
+                if subscribe_task is not None and not subscribe_task.done():
+                    subscribe_task.cancel()
+                    try:
+                        await subscribe_task
+                    except asyncio.CancelledError:
+                        pass
+                elif subscribe_task is not None and subscribe_task.done():
+                    exc = None
+                    if not subscribe_task.cancelled():
+                        exc = subscribe_task.exception()
+                    if exc:
+                        logger.error(
+                            "inbox_consumer: subscribe_task raised unexpectedly error=%s — restarting",
+                            type(exc).__name__,
+                        )
+
+                event_bus = get_event_bus(
+                    redis_client=redis_client,
+                    group=GROUP,
+                    consumer=consumer_name,
+                )
+                subscribe_task = asyncio.create_task(
+                    event_bus.subscribe(
+                        topics=stream_keys,
+                        group=GROUP,
+                        consumer_name=consumer_name,
+                        handler=_handle_event,
+                    )
+                )
+
+            # Wait RESCAN_INTERVAL. If subscribe_task finishes early, restart next tick.
+            # asyncio.wait() with timeout does NOT cancel the task — unlike wait_for().
+            try:
+                done, _ = await asyncio.wait(
+                    {subscribe_task},
+                    timeout=RESCAN_INTERVAL,
+                )
+                if done:
+                    # subscribe() finished — should not happen; force restart next tick.
+                    subscribe_task = None
+            except asyncio.CancelledError:
+                if subscribe_task and not subscribe_task.done():
+                    subscribe_task.cancel()
+                    try:
+                        await subscribe_task
+                    except asyncio.CancelledError:
+                        pass
+                raise
     finally:
         await redis_client.aclose()
-        logger.info("inbox_consumer.stopped", consumer=consumer_name)
+        logger.info("inbox_consumer: stopped consumer=%s", consumer_name)
 
 
 if __name__ == "__main__":

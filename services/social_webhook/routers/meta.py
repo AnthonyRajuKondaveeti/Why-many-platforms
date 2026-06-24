@@ -21,6 +21,7 @@ Resilience rules:
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -34,6 +35,7 @@ from services.social_webhook.validators.dedup import is_duplicate
 from services.social_webhook.validators.hmac import validate_signature
 from shared.core.eventbus.schemas import TOPIC_INBOX_MESSAGE_RECEIVED, PycoreEvent
 from shared.observability.metrics import WEBHOOK_EVENTS_TOTAL
+from shared.observability.tracing import inject_trace_context
 
 logger = logging.getLogger(__name__)
 
@@ -79,30 +81,19 @@ async def get_db_session(request: Request) -> AsyncGenerator[AsyncSession | None
 
 # ── Webhook buffer helper ─────────────────────────────────────────────────────
 
-_BUFFER_DDL = """
-CREATE TABLE IF NOT EXISTS webhook_buffer (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    platform TEXT NOT NULL,
-    raw_payload JSONB NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    processed BOOLEAN NOT NULL DEFAULT FALSE
-)
-"""
-
-
 async def _write_to_buffer(
     session: AsyncSession,
     platform: str,
     raw_payload: dict,
+    org_id: str = "",
 ) -> None:
-    """Write an unparseable / Redis-unavailable event to the webhook_buffer table."""
-    # Ensure the table exists (idempotent CREATE TABLE IF NOT EXISTS).
-    await session.execute(text(_BUFFER_DDL))
+    """Write a Redis-unavailable event to the webhook_buffer table."""
     await session.execute(
         text(
-            "INSERT INTO webhook_buffer (platform, raw_payload) VALUES (:platform, :payload::jsonb)"
+            "INSERT INTO webhook_buffer (org_id, platform, raw_payload) "
+            "VALUES (:org_id::uuid, :platform, :payload::jsonb)"
         ),
-        {"platform": platform, "payload": json.dumps(raw_payload)},
+        {"org_id": org_id, "platform": platform, "payload": json.dumps(raw_payload)},
     )
     await session.commit()
     logger.info(
@@ -112,6 +103,36 @@ async def _write_to_buffer(
 
 
 # ── Main endpoint ─────────────────────────────────────────────────────────────
+
+
+@router.get("/meta")
+async def verify_meta_webhook(request: Request) -> Response:
+    """Respond to Meta's webhook verification challenge (GET request).
+
+    Meta sends this GET when you first register or update a webhook URL in
+    the developer dashboard.  It expects the hub.challenge value echoed back
+    as plain text with HTTP 200.  Returns 403 if the verify token doesn't match.
+    """
+    mode = request.query_params.get("hub.mode")
+    token = request.query_params.get("hub.verify_token")
+    challenge = request.query_params.get("hub.challenge", "")
+
+    expected_token: str = request.app.state.settings.meta_webhook_verify_token
+
+    if (
+        mode == "subscribe"
+        and expected_token
+        and token is not None
+        and hmac.compare_digest(token, expected_token)
+    ):
+        logger.info("meta_webhook: verification challenge accepted")
+        return Response(content=challenge, media_type="text/plain")
+
+    logger.warning(
+        "meta_webhook: verification failed mode=%s",
+        mode,
+    )
+    return Response(status_code=403)
 
 
 @router.post("/meta", status_code=200)
@@ -127,16 +148,30 @@ async def receive_meta_webhook(
     # ── 1. Read raw body (must happen before json() to preserve bytes for HMAC) ─
     raw_body: bytes = await request.body()
 
+    # Reject non-JSON content types early — avoids spending JSON parse time on
+    # crafted binary payloads.  Return 200 to prevent retry loops from Meta.
+    content_type = request.headers.get("content-type", "").split(";")[0].strip()
+    if content_type and content_type != "application/json":
+        logger.warning("meta_webhook: unexpected content-type=%s", content_type)
+        WEBHOOK_EVENTS_TOTAL.labels(platform="meta", status="invalid_content_type").inc()
+        return Response(status_code=200)
+
     # Determine platform from payload object field (default to "meta").
     # We parse tentatively here; full parse happens after HMAC validation.
     try:
         body_json: dict = json.loads(raw_body)
     except (json.JSONDecodeError, ValueError):
         logger.warning("meta_webhook: invalid JSON body")
-        WEBHOOK_EVENTS_TOTAL.labels(platform="meta", status="invalid_signature").inc()
+        WEBHOOK_EVENTS_TOTAL.labels(platform="meta", status="invalid_json").inc()
         return Response(status_code=200)
 
-    platform: str = body_json.get("object", "meta")
+    # Normalize Meta's "object" field to our internal platform names.
+    _raw_platform: str = body_json.get("object", "meta")
+    _platform_map: dict[str, str] = {
+        "page": "facebook",
+        "whatsapp_business_account": "whatsapp",
+    }
+    platform: str = _platform_map.get(_raw_platform, _raw_platform)
 
     # ── 2. HMAC validation ────────────────────────────────────────────────────
     signature_header: str = request.headers.get("X-Hub-Signature-256", "")
@@ -159,26 +194,114 @@ async def receive_meta_webhook(
     redis_client = request.app.state.redis
     event_bus = request.app.state.event_bus
 
-    # TODO (Phase 2): resolve org_id from platform_user_id → org lookup table.
-    # For now use entry[0]["id"] (the page_id) as a placeholder org_id.
-    placeholder_org_id: str = str(entries[0].get("id", "unknown"))
-
     for entry in entries:
+        # Each entry has its own business account ID — resolve org per entry
+        # so a multi-entry payload containing multiple business IDs routes correctly.
+        entry_business_id: str = str(entry.get("id", "unknown"))
+
+        # WhatsApp org resolution uses phone_number_id (from change value metadata),
+        # not the WABA ID in entry.id — the two IDs differ and we store phone_number_id
+        # in connected_accounts.platform_user_id.  Skip the early lookup for WhatsApp;
+        # resolution happens per-change below where metadata is available.
+        if platform == "whatsapp":
+            entry_org_id: str | None = None
+        else:
+            entry_org_id = await _resolve_org_id(session, entry_business_id, platform)
+            if entry_org_id is None:
+                logger.warning(
+                    "meta_webhook: no org found for entry id=%s platform=%s — skipping",
+                    entry_business_id, platform,
+                )
+                WEBHOOK_EVENTS_TOTAL.labels(platform=platform, status="org_not_found").inc()
+                continue
+
         # Meta payloads use either "messaging" (direct messages) or
         # "changes" (feed changes, comments, etc.).
         messaging_events: list[dict] = entry.get("messaging", [])
         if not messaging_events:
-            # Try changes[] — extract message-type changes only.
             for change in entry.get("changes", []):
                 value = change.get("value", {})
-                if "messages" in value:
+                field = change.get("field", "")
+
+                # Facebook page post comments: field=feed, item=comment, verb=add
+                if (
+                    field in ("feed", "comments")
+                    and value.get("item") == "comment"
+                    and value.get("verb", "add") == "add"
+                ):
+                    comment_id = value.get("comment_id") or value.get("id")
+                    text = value.get("message") or value.get("text", "")
+                    from_obj = value.get("from", {})
+                    sender_id = str(from_obj.get("id", "unknown"))
+                    sender_name = from_obj.get("name") or from_obj.get("username")
+                    if not comment_id or not text:
+                        continue
+                    # Skip page's own comment echoes (simple sender-ID check)
+                    if sender_id == entry_business_id:
+                        continue
+                    # Redis marker: publish_post sets outbound:{platform}:{org}:{id}
+                    # for comment replies so we can filter the echo without relying
+                    # on ID matching (Page ID ≠ IGSID causes false negatives above).
+                    _echo_key = f"outbound:{platform}:{entry_org_id}:{comment_id}"
+                    try:
+                        if await redis_client.exists(_echo_key):
+                            await redis_client.delete(_echo_key)
+                            continue
+                    except Exception:
+                        pass  # Redis unavailable — process normally, worst case is a duplicate
+                    await _handle_message(
+                        platform=platform,
+                        org_id=entry_org_id,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        message_id=comment_id,
+                        thread_id=value.get("post_id", comment_id),
+                        content=text,
+                        message_type="comment",
+                        redis_client=redis_client,
+                        event_bus=event_bus,
+                        session=session,
+                        raw_payload=body_json,
+                    )
+
+                # WhatsApp Business inbound messages
+                elif "messages" in value and platform == "whatsapp":
+                    # Resolve org by phone_number_id (stored as platform_user_id).
+                    phone_number_id: str = value.get("metadata", {}).get("phone_number_id", "")
+                    wa_org_id: str | None = (
+                        await _resolve_org_id(session, phone_number_id, "whatsapp")
+                        if phone_number_id else None
+                    )
+                    if wa_org_id is None:
+                        logger.warning(
+                            "meta_webhook: no org for whatsapp phone_number_id=%s — skipping",
+                            phone_number_id,
+                        )
+                        WEBHOOK_EVENTS_TOTAL.labels(platform="whatsapp", status="org_not_found").inc()
+                        continue
+
+                    # Build a wa_id → display name map from the contacts array.
+                    contacts_map: dict[str, str | None] = {
+                        c.get("wa_id", ""): c.get("profile", {}).get("name")
+                        for c in value.get("contacts", [])
+                    }
+
                     for msg in value["messages"]:
+                        if msg.get("type") != "text":
+                            continue  # skip non-text messages (image, audio, etc.)
+                        sender_id = str(msg.get("from", "unknown"))
+                        message_id = msg.get("id", "")
+                        content = msg.get("text", {}).get("body", "")
+                        if not message_id or not content:
+                            continue
                         await _handle_message(
-                            platform=platform,
-                            org_id=placeholder_org_id,
-                            sender_id=msg.get("from", {}).get("id", "unknown"),
-                            message_id=msg.get("id", ""),
-                            content=msg.get("text", {}).get("body", ""),
+                            platform="whatsapp",
+                            org_id=wa_org_id,
+                            sender_id=sender_id,
+                            sender_name=contacts_map.get(sender_id),
+                            message_id=message_id,
+                            thread_id=sender_id,  # WA thread = customer phone number
+                            content=content,
                             redis_client=redis_client,
                             event_bus=event_bus,
                             session=session,
@@ -193,13 +316,31 @@ async def receive_meta_webhook(
                 continue  # malformed — skip
 
             sender_id: str = msg_event.get("sender", {}).get("id", "unknown")
+            sender_name: str | None = msg_event.get("sender", {}).get("name")
+            recipient_id: str = msg_event.get("recipient", {}).get("id", "")
+            thread_id: str = f"{sender_id}_{recipient_id}" if recipient_id else sender_id
             content: str = message.get("text", "")
+
+            # Skip echo: Meta fires a webhook for messages we sent ourselves.
+            # sender_id == entry_business_id catches Facebook echoes where the page
+            # ID matches.  For Instagram, the IGSID in sender.id can differ from
+            # the numeric page ID in entry.id, so we also check message.is_echo
+            # which Meta sets to True for all API-sent message echoes.
+            if sender_id == entry_business_id or message.get("is_echo", False):
+                logger.info(
+                    "meta_webhook: skipping echo from own account platform=%s message_id=%s",
+                    platform, message_id,
+                )
+                WEBHOOK_EVENTS_TOTAL.labels(platform=platform, status="echo_skipped").inc()
+                continue
 
             await _handle_message(
                 platform=platform,
-                org_id=placeholder_org_id,
+                org_id=entry_org_id,
                 sender_id=sender_id,
+                sender_name=sender_name,
                 message_id=message_id,
+                thread_id=thread_id,
                 content=content,
                 redis_client=redis_client,
                 event_bus=event_bus,
@@ -215,8 +356,11 @@ async def _handle_message(
     platform: str,
     org_id: str,
     sender_id: str,
+    sender_name: str | None,
     message_id: str,
+    thread_id: str,
     content: str,
+    message_type: str = "dm",
     redis_client,
     event_bus,
     session: AsyncSession | None,
@@ -241,7 +385,7 @@ async def _handle_message(
         )
         if session is not None:
             try:
-                await _write_to_buffer(session, platform, raw_payload)
+                await _write_to_buffer(session, platform, raw_payload, org_id)
             except Exception as buf_exc:
                 logger.error(
                     "meta_webhook: webhook_buffer write failed platform=%s error=%s",
@@ -264,11 +408,16 @@ async def _handle_message(
         event_type=TOPIC_INBOX_MESSAGE_RECEIVED,
         org_id=org_id,
         payload={
+            "org_id": org_id,
             "platform": platform,
             "message_id": message_id,
             "sender_platform_id": sender_id,
+            "sender_name": sender_name,
+            "thread_id": thread_id,
             "content": content,
+            "message_type": message_type,
             "received_at": datetime.now(UTC).isoformat(),
+            "_trace": inject_trace_context({}),
         },
     )
 
@@ -280,15 +429,13 @@ async def _handle_message(
             partition_key=org_id,
         )
     except Exception as exc:
-        # Non-fatal: dedup key is already set, so the event won't be re-processed
-        # if the caller retries. Log the loss and return 200 anyway.
         logger.error(
             "meta_webhook: event_bus publish failed platform=%s message_id=%s error=%s",
             platform,
             message_id,
             type(exc).__name__,
         )
-        WEBHOOK_EVENTS_TOTAL.labels(platform=platform, status="received").inc()
+        WEBHOOK_EVENTS_TOTAL.labels(platform=platform, status="publish_failed").inc()
         return
 
     # ── c. Prometheus counter ─────────────────────────────────────────────────
@@ -299,3 +446,35 @@ async def _handle_message(
         message_id,
         org_id,
     )
+
+
+async def _resolve_org_id(
+    session: AsyncSession | None, platform_user_id: str, platform: str
+) -> str | None:
+    """Resolve the org_id for a webhook entry's business account ID.
+
+    Returns None when no matching connected account is found so the caller can
+    skip the entry rather than routing it to an arbitrary or incorrect tenant.
+    The previous fallback (SELECT … LIMIT 1 with no WHERE on platform_user_id)
+    was removed because it silently routed messages to the wrong org in any
+    multi-tenant deployment.
+    """
+    if session is None:
+        return None
+
+    try:
+        result = await session.execute(
+            text(
+                "SELECT org_id FROM connected_accounts "
+                "WHERE platform = :platform AND platform_user_id = :pid AND is_active = true "
+                "LIMIT 1"
+            ),
+            {"platform": platform, "pid": platform_user_id},
+        )
+        row = result.fetchone()
+        if row:
+            return str(row[0])
+    except Exception as exc:
+        logger.warning("meta_webhook: org_id lookup failed error=%s", type(exc).__name__)
+
+    return None

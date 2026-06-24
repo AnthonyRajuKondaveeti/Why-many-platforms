@@ -31,6 +31,7 @@ RUN pip install --upgrade pip \
        "pydantic-settings>=2.5" \
        "sqlalchemy[asyncio]>=2.0" \
        "asyncpg>=0.29" \
+       "httpx>=0.27" \
        "opentelemetry-api>=1.25" \
        "opentelemetry-sdk>=1.25" \
        "opentelemetry-exporter-otlp-proto-grpc>=1.25" \
@@ -38,7 +39,8 @@ RUN pip install --upgrade pip \
        "structlog>=24.1" \
        "prometheus-client>=0.20" \
        "cryptography>=43.0" \
-       "PyJWT>=2.9"
+       "PyJWT>=2.9" \
+       "openai>=1.40.0"
 
 # ── Stage 2: production ───────────────────────────────────────────────────────
 FROM python:3.12-slim AS production
@@ -61,6 +63,8 @@ RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* \
 # IMPORTANT: shared/ must come before workers/ so the PYTHONPATH includes
 # both packages. Build context is the project root.
 COPY shared/ ./shared/
+COPY services/__init__.py ./services/__init__.py
+COPY services/social_api/ ./services/social_api/
 COPY workers/ ./workers/
 
 # No credentials in any layer — all secrets are injected at runtime via env.

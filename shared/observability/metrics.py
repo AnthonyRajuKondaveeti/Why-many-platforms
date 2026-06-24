@@ -95,6 +95,13 @@ EVENT_BUS_CONSUMER_LAG = Gauge(
     labelnames=["topic", "group"],
 )
 
+AI_BUDGET_EXHAUSTED_TOTAL = Counter(
+    "ai_budget_exhausted_total",
+    "Total times any org's monthly token budget was exhausted, preventing generation",
+    # org_id intentionally excluded — per-org labels create O(tenants) time-series
+    # and can OOM Prometheus. org_id is logged in the structured ERROR log line instead.
+)
+
 AI_SUGGESTION_LATENCY = Histogram(
     "ai_suggestion_latency_seconds",
     "End-to-end latency for AI suggestion generation (LLM call + post-processing)",
@@ -115,14 +122,27 @@ CIRCUIT_BREAKER_STATE = Gauge(
 
 WS_CONNECTED_SESSIONS = Gauge(
     "ws_connected_sessions",
-    "Current Socket.IO sessions connected",
-    ["org_id"],
+    "Current Socket.IO sessions connected (global — org_id excluded to avoid cardinality explosion)",
+    # org_id excluded: with 1000+ tenants each gauge label creates a separate time-series.
 )
 
 WS_MESSAGES_PUSHED_TOTAL = Counter(
     "ws_messages_pushed_total",
     "Total WebSocket messages pushed to clients",
-    ["org_id", "event_type"],
+    # event_type only — org_id excluded to prevent cardinality explosion.
+    ["event_type"],
+)
+
+EVENT_BUS_DLQ_TOTAL = Counter(
+    "event_bus_dlq_total",
+    "Total messages moved to the dead-letter queue after max_retries exhausted",
+    labelnames=["stream", "reason"],
+)
+
+WEBHOOK_RECOVERY_FAILED_TOTAL = Counter(
+    "webhook_recovery_failed_total",
+    "Total webhook buffer rows that failed to publish during recovery sweeps",
+    labelnames=["reason"],
 )
 
 

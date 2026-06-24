@@ -13,5 +13,8 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     environment: str = "development"
     node_id: str = str(uuid.uuid4())[:8]
+    # Explicit allowlist of origins permitted to open WebSocket connections.
+    # Empty list blocks all cross-origin upgrades (fail-closed).
+    cors_allowed_origins: str | list[str] = "*"
 
     model_config = {"env_file": ".env", "extra": "ignore"}

@@ -24,7 +24,8 @@ RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* \
   && rm -rf /wheels
 
 COPY shared/ ./shared/
-COPY services/ws-server/ ./services/ws-server/
+COPY services/__init__.py ./services/__init__.py
+COPY services/ws_server/ ./services/ws_server/
 
 USER appuser
 

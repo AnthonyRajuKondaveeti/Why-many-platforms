@@ -37,14 +37,16 @@ RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* \
 
 # Copy application code last (changes most frequently)
 COPY shared/ ./shared/
-COPY services/social-api/ ./services/social-api/
+COPY services/__init__.py ./services/__init__.py
+COPY services/social_api/ ./services/social_api/
+COPY migrations/ ./migrations/
 
 # Drop to non-root for all subsequent commands
 USER appuser
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"
 
 CMD ["uvicorn", "services.social_api.main:app", \
      "--host", "0.0.0.0", "--port", "8000", \

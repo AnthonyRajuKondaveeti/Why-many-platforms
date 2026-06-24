@@ -49,7 +49,7 @@ class ConnectedAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         comment="The internal user who performed the OAuth flow.",
     )
     platform: Mapped[str] = mapped_column(
-        sa.Enum(PlatformType, name="platform_type", create_type=False),
+        sa.Enum(PlatformType, name="platform_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         comment="Social platform: instagram | facebook | linkedin | x | youtube | telegram",
     )

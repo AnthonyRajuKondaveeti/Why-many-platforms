@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 # ── Instagram Graph API constants ─────────────────────────────────────────────
 
 _GRAPH_BASE = "https://graph.instagram.com/v20.0"
-_AUTH_URL = "https://api.instagram.com/oauth/authorize"
+_AUTH_URL = "https://www.instagram.com/oauth/authorize"
 _TOKEN_URL = "https://api.instagram.com/oauth/access_token"
 _EXCHANGE_URL = f"{_GRAPH_BASE}/access_token"       # ig_exchange_token
 _REFRESH_URL = f"{_GRAPH_BASE}/refresh_access_token"  # ig_refresh_token
@@ -116,6 +116,7 @@ class InstagramConnector:
             scopes = [
                 "instagram_business_basic",
                 "instagram_business_manage_messages",
+                "instagram_business_manage_comments",
             ]
         params = {
             "client_id": self._client_id,
@@ -509,6 +510,44 @@ class InstagramConnector:
         comments.sort(key=lambda m: m.received_at, reverse=True)
         return ConnectorResult.ok(comments)
 
+    async def send_dm(
+        self,
+        account_id: str,
+        token_pair: TokenPair,
+        recipient_id: str,
+        content: str,
+    ) -> ConnectorResult[str]:
+        """Send an Instagram Direct Message via the Messaging API.
+
+        Uses POST /{ig-user-id}/messages — distinct from the comment reply
+        endpoint.  recipient_id is the sender's Instagram-scoped user ID
+        (stored on InboxMessage.sender_platform_id).
+        """
+        user_id = token_pair.platform_user_id
+        try:
+            resp = await self._http.post(
+                f"{_GRAPH_BASE}/{user_id}/messages",
+                json={
+                    "recipient": {"id": recipient_id},
+                    "message": {"text": content},
+                },
+                params={"access_token": token_pair.access_token},
+            )
+        except httpx.RequestError as exc:
+            return ConnectorResult.err("network_error", f"send_dm failed: {type(exc).__name__}")
+
+        if resp.status_code == 429:
+            retry_after, remaining = self._parse_rate_limit(resp)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
+
+        if resp.status_code not in (200, 201):
+            return ConnectorResult.err("platform_error", f"send_dm returned {resp.status_code}")
+
+        return ConnectorResult.ok(resp.json().get("message_id", ""))
+
     async def reply(
         self,
         account_id: str,
@@ -516,7 +555,7 @@ class InstagramConnector:
         thread_id: str,
         content: str,
     ) -> ConnectorResult[str]:
-        """Post a reply to a comment or DM thread."""
+        """Post a reply to an Instagram comment thread."""
         try:
             resp = await self._http.post(
                 f"{_GRAPH_BASE}/{thread_id}/replies",

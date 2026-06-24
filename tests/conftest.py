@@ -369,6 +369,8 @@ def mock_secret_provider(rsa_test_keypair):
             # Instagram credentials (used in connector tests)
             "INSTAGRAM_CLIENT_SECRET": "test_instagram_client_secret",
             "INSTAGRAM_APP_SECRET": "test_instagram_app_secret",
+            # Facebook credentials (used in connector tests)
+            "FACEBOOK_CLIENT_SECRET": "test_facebook_client_secret",
         }
 
         async def get(self, key: str) -> str:

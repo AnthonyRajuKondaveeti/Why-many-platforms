@@ -8,7 +8,6 @@ class Settings(BaseSettings):
 
     redis_url: str
     event_bus_url: str
-    jwt_secret_key: str
     jwt_algorithm: str = "RS256"
     cors_origins: list[str] = []
     log_level: str = "INFO"

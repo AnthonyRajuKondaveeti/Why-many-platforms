@@ -24,7 +24,8 @@ RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* \
   && rm -rf /wheels
 
 COPY shared/ ./shared/
-COPY services/social-webhook/ ./services/social-webhook/
+COPY services/__init__.py ./services/__init__.py
+COPY services/social_webhook/ ./services/social_webhook/
 
 USER appuser
 

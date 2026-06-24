@@ -10,6 +10,7 @@ Queue layout
 │ inbox_queue         │ 8           │ 4        │ Incoming message processing  │
 │ analytics_queue     │ 2           │ 1        │ Metrics pull & aggregation   │
 │ token_refresh_queue │ 2           │ 1        │ OAuth token refresh sweeps   │
+│ leads_queue         │ 2           │ 1        │ CRM lead sync (HubSpot)      │
 └─────────────────────┴─────────────┴──────────┴──────────────────────────────┘
 
 Routing
@@ -108,6 +109,11 @@ QUEUES: tuple[Queue, ...] = (
         exchange=_default_exchange,
         routing_key="token_refresh_queue",
     ),
+    Queue(
+        "leads_queue",
+        exchange=_default_exchange,
+        routing_key="leads_queue",
+    ),
 )
 
 # ── Task routing — explicit queue per task module prefix ──────────────────────
@@ -122,6 +128,7 @@ TASK_ROUTES: dict[str, dict[str, str]] = {
     "workers.tasks.inbox.*":      {"queue": "inbox_queue"},
     "workers.tasks.analytics.*":  {"queue": "analytics_queue"},
     "workers.tasks.token.*":      {"queue": "token_refresh_queue"},
+    "workers.tasks.leads.*":      {"queue": "leads_queue"},
 }
 
 # ── Celery configuration ───────────────────────────────────────────────────────
@@ -190,9 +197,18 @@ celery_app.autodiscover_tasks(
         "workers.tasks.inbox",
         "workers.tasks.analytics",
         "workers.tasks.token",
+        "workers.tasks.leads",
+        "workers.tasks.linkedin_poll",
+        "workers.tasks.youtube_poll",
+        "workers.tasks.webhook_recovery",
     ],
-    force=False,  # only discovers when packages are importable
+    force=True,
 )
+
+# Register worker_process_init / worker_process_shutdown signals so every
+# Celery worker process gets a persistent asyncio event loop and DB pool.
+# Must be imported after celery_app is defined (signal registration is eager).
+import workers.celery.async_setup  # noqa: E402, F401
 
 logger.info(
     "Celery app initialised: broker=%s queues=%s",

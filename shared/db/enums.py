@@ -14,6 +14,12 @@ class PlatformType(enum.StrEnum):
     X = "x"
     YOUTUBE = "youtube"
     TELEGRAM = "telegram"
+    WHATSAPP = "whatsapp"
+
+
+class PostType(enum.StrEnum):
+    POST = "post"
+    REPLY = "reply"
 
 
 class PostStatus(enum.StrEnum):
@@ -22,6 +28,7 @@ class PostStatus(enum.StrEnum):
     PUBLISHING = "publishing"
     PUBLISHED = "published"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class MessageType(enum.StrEnum):
@@ -36,3 +43,10 @@ class MessageStatus(enum.StrEnum):
     READ = "read"
     REPLIED = "replied"
     SNOOZED = "snoozed"
+
+
+class IntentLabel(enum.StrEnum):
+    LEAD = "lead"
+    SUPPORT = "support"
+    SPAM = "spam"
+    OTHER = "other"

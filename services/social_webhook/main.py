@@ -29,9 +29,11 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI
 from prometheus_client import make_asgi_app
 
-from services.social_webhook.routers import meta
+from services.social_webhook.routers import linkedin, meta, telegram
 from services.social_webhook.settings import Settings
 from shared.core.eventbus.factory import close_event_bus, get_event_bus
+from shared.middleware.rate_limit import RateLimitMiddleware
+from shared.middleware.security_headers import SecurityHeadersMiddleware
 from shared.observability.logging import configure_logging
 from shared.observability.metrics import PrometheusMiddleware
 from shared.observability.tracing import TraceIdMiddleware, configure_tracing
@@ -72,6 +74,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Cache HMAC secret at startup — never fetch per request.
     # Phase 2: load from SecretProvider. For now, use settings.
     app.state.instagram_app_secret = settings.instagram_app_secret
+    app.state.telegram_webhook_secret = settings.telegram_webhook_secret
+    app.state.linkedin_webhook_secret = settings.linkedin_webhook_secret
 
     app.state.settings = settings
 
@@ -111,10 +115,28 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    # 300 req / 60 s per IP — generous limit for legitimate webhook providers
+    # (Meta can send bursts); health probes excluded.
+    app.add_middleware(
+        RateLimitMiddleware,
+        max_requests=300,
+        window_seconds=60,
+        key_prefix="rl:webhook",
+        excluded_paths=("/health", "/metrics"),
+    )
+
     app.add_middleware(PrometheusMiddleware, service_name="social-webhook")
     app.add_middleware(TraceIdMiddleware)
 
     app.include_router(meta.router, prefix="/webhooks")
+    app.include_router(telegram.router, prefix="/webhooks")
+    app.include_router(linkedin.router, prefix="/webhooks")
+
+    @app.get("/health", include_in_schema=False)
+    async def health() -> dict:
+        return {"status": "ok"}
 
     # Prometheus metrics — internal scrape only, not public.
     app.mount("/metrics", make_asgi_app())

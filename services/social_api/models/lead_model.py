@@ -32,7 +32,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from shared.db.base import Base, CreatedAtMixin, UUIDPrimaryKeyMixin
-from shared.db.enums import PlatformType
+from shared.db.enums import IntentLabel, PlatformType
 
 
 class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
@@ -51,7 +51,7 @@ class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
         comment="The inbox message that generated this lead. NULL for manually created leads.",
     )
     platform: Mapped[str | None] = mapped_column(
-        sa.Enum(PlatformType, name="platform_type", create_type=False),
+        sa.Enum(PlatformType, name="platform_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=True,
         comment="Platform the lead originated from. NULL for manually created leads.",
     )
@@ -80,6 +80,12 @@ class Lead(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
         nullable=False,
         server_default=sa.text("0"),
         comment="AI-assigned intent score 0-100. 70+ = high intent → routed to sales rep.",
+    )
+    intent_label: Mapped[str] = mapped_column(
+        sa.Enum(IntentLabel, name="intent_label", create_type=False, values_callable=lambda x: [e.value for e in x]),
+        nullable=False,
+        server_default=sa.text("'other'"),
+        comment="Classifier label: lead | support | spam | other.",
     )
 
     # ── CRM sync ─────────────────────────────────────────────────────────────

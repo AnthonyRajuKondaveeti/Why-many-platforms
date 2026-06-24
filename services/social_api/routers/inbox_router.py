@@ -19,18 +19,27 @@ Security
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from celery import Celery
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from services.social_api.services import inbox_service, post_service
 from shared.auth.middleware import JWTClaims, get_authed_session
 from shared.auth.rbac import Permission, require_permission
+
+# Minimal Celery sender — only needs the broker URL, not the full workers app.
+# social-api does NOT import the workers package; it just pushes task messages.
+_celery_sender = Celery(
+    broker=os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/1"),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +57,15 @@ class InboxMessageOut(BaseModel):
     platform: str
     platform_message_id: str
     sender_name: str | None
+    sender_platform_id: str | None = None
     body: str | None
     status: str
     created_at: datetime
     metadata: dict | None = None
+    # Top-level direction so the frontend does not need to inspect metadata.
+    # "inbound"  — message received from a contact.
+    # "outbound" — reply sent by the account owner (stored by post_service).
+    direction: str = "inbound"
 
 
 class InboxListResponse(BaseModel):
@@ -88,42 +102,15 @@ async def list_inbox_messages(
     caller's ``org_id`` are ever returned — the explicit org_id filter below
     is an extra defence-in-depth check.
     """
-    from services.social_api.models.inbox_model import InboxMessage  # noqa: PLC0415
-
-    stmt = (
-        select(InboxMessage)
-        .where(InboxMessage.org_id == claims.org_id)
-        .order_by(InboxMessage.created_at.desc())
+    rows, next_cursor = await inbox_service.list_messages(
+        session=session,
+        org_id=claims.org_id,
+        platform=platform,
+        status=status,
+        thread_id=thread_id,
+        before=before,
+        limit=limit,
     )
-
-    if platform is not None:
-        stmt = stmt.where(InboxMessage.platform == platform)
-
-    if status is not None:
-        stmt = stmt.where(InboxMessage.status == status)
-
-    if thread_id is not None:
-        # thread_id lives in the metadata_ JSONB column
-        stmt = stmt.where(
-            InboxMessage.metadata_["thread_id"].as_string() == thread_id
-        )
-
-    if before is not None:
-        # Cursor: fetch rows strictly older than the cursor timestamp
-        before_dt = datetime.fromisoformat(before)
-        stmt = stmt.where(InboxMessage.created_at < before_dt)
-
-    # Fetch one extra row to detect whether another page exists
-    stmt = stmt.limit(limit + 1)
-
-    result = await session.execute(stmt)
-    rows = list(result.scalars().all())
-
-    next_cursor: str | None = None
-    if len(rows) > limit:
-        # Pop the sentinel row and derive the cursor from its created_at
-        extra = rows.pop()
-        next_cursor = extra.created_at.isoformat()
 
     messages = [
         InboxMessageOut(
@@ -138,7 +125,13 @@ async def list_inbox_messages(
                 row.status.value if hasattr(row.status, "value") else row.status
             ),
             created_at=row.created_at,
+            sender_platform_id=row.sender_platform_id,
             metadata=row.metadata_,
+            direction=(
+                "outbound"
+                if (row.metadata_ or {}).get("direction") == "outbound"
+                else "inbound"
+            ),
         )
         for row in rows
     ]
@@ -168,30 +161,12 @@ async def update_message_status(
     org_id explicitly for defence-in-depth.  Returns 404 if the message does
     not exist or does not belong to this org.
     """
-    from services.social_api.models.inbox_model import InboxMessage  # noqa: PLC0415
-
-    # Fetch the row first so we can return the full updated object
-    result = await session.execute(
-        select(InboxMessage).where(
-            InboxMessage.id == message_id,
-            InboxMessage.org_id == claims.org_id,
-        )
+    message = await inbox_service.set_message_status(
+        session=session,
+        org_id=claims.org_id,
+        message_id=message_id,
+        status=body.status,
     )
-    message = result.scalar_one_or_none()
-
-    if message is None:
-        raise HTTPException(status_code=404, detail="Message not found")
-
-    # Apply the status update
-    await session.execute(
-        update(InboxMessage)
-        .where(InboxMessage.id == message_id)
-        .values(status=body.status)
-    )
-    await session.flush()
-
-    # Refresh the in-memory object so it reflects the new status
-    await session.refresh(message)
 
     logger.info(
         "inbox: status updated message_id=%s status=%s org_id=%s user_id=%s",
@@ -215,3 +190,80 @@ async def update_message_status(
         created_at=message.created_at,
         metadata=message.metadata_,
     )
+
+
+# ── POST /social/inbox/{message_id}/reply ─────────────────────────────────────
+
+
+class ReplyRequest(BaseModel):
+    content: str
+
+
+class ReplyResponse(BaseModel):
+    post_id: UUID
+    status: str
+
+
+@router.post(
+    "/social/inbox/{message_id}/reply",
+    response_model=ReplyResponse,
+    status_code=201,
+)
+async def reply_to_message(
+    message_id: UUID,
+    body: ReplyRequest,
+    request: Request,
+    claims: JWTClaims = Depends(require_permission(Permission.REPLY)),
+    session: AsyncSession = Depends(get_authed_session),
+) -> ReplyResponse:
+    """Compose and immediately queue a reply to an inbox message.
+
+    Creates a posts row (post_type=reply, status=scheduled) and marks the
+    source inbox message as "replied" — both in a single transaction.
+
+    The post is then dispatched directly to publishing_queue so it is
+    published without waiting for the Celery beat's next polling cycle.
+    This gives replies sub-second queue latency rather than up-to-60-second
+    beat latency.
+
+    The reply goes through the identical publishing pipeline as a scheduled
+    post: the same Celery task, the same circuit breakers, the same DLQ.
+    There is no separate "fast path" code — only a direct dispatch vs. beat.
+
+    Returns HTTP 404 if the message does not exist or does not belong to
+    the caller's org (RLS defence-in-depth).
+    """
+    post = await post_service.create_reply(
+        session=session,
+        event_bus=request.app.state.event_bus,
+        org_id=claims.org_id,
+        message_id=message_id,
+        content=body.content,
+    )
+
+    # Dispatch immediately to publishing_queue — bypasses beat polling delay.
+    # Wrapped in asyncio.to_thread because send_task is a blocking Redis LPUSH.
+    try:
+        await asyncio.to_thread(
+            _celery_sender.send_task,
+            "workers.tasks.publishing.publish_post",
+            kwargs={"post_id": str(post.id), "org_id": str(claims.org_id)},
+            queue="publishing_queue",
+        )
+        logger.info(
+            "inbox: reply queued post_id=%s message_id=%s org_id=%s",
+            post.id,
+            message_id,
+            claims.org_id,
+        )
+    except Exception as exc:
+        # Dispatch failure is non-fatal: the post is committed in status=scheduled
+        # so the Celery beat will pick it up on its next poll (at most ~60s delay).
+        logger.error(
+            "inbox: celery dispatch failed post_id=%s error=%s "
+            "(beat will retry via scheduled poll)",
+            post.id,
+            type(exc).__name__,
+        )
+
+    return ReplyResponse(post_id=post.id, status="queued")

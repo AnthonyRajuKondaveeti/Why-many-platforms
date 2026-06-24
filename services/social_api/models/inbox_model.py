@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from services.social_api.models.account_model import ConnectedAccount
     from services.social_api.models.ai_suggestion_model import AiSuggestion
+    from services.social_api.models.conversation_model import Conversation
     from services.social_api.models.lead_model import Lead
 
 import sqlalchemy as sa
@@ -50,17 +51,17 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         comment="The social account that received this message.",
     )
     platform: Mapped[str] = mapped_column(
-        sa.Enum(PlatformType, name="platform_type", create_type=False),
+        sa.Enum(PlatformType, name="platform_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         comment="Source platform. Denormalised for query convenience.",
     )
     message_type: Mapped[str] = mapped_column(
-        sa.Enum(MessageType, name="message_type", create_type=False),
+        sa.Enum(MessageType, name="message_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         comment="dm | comment | mention | reaction",
     )
     status: Mapped[str] = mapped_column(
-        sa.Enum(MessageStatus, name="message_status", create_type=False),
+        sa.Enum(MessageStatus, name="message_status", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         server_default=sa.text("'unread'"),
         comment="unread | read | replied | snoozed",
@@ -96,6 +97,14 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         comment="Platform-specific metadata (e.g. thread_id, post_id for comments).",
     )
 
+    # ── Conversation FK ──────────────────────────────────────────────────────
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     # ── Assignment ───────────────────────────────────────────────────────────
     assigned_to: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -112,6 +121,9 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     connected_account: Mapped[ConnectedAccount] = relationship(
         back_populates="inbox_messages",
     )
+    conversation: Mapped[Conversation | None] = relationship(
+        back_populates="messages",
+    )
     ai_suggestions: Mapped[list[AiSuggestion]] = relationship(
         back_populates="message",
     )
@@ -121,11 +133,12 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     # ── Unique constraint for idempotent ingestion ────────────────────────────
+    # Migration 005 narrowed this from (org_id, platform, platform_message_id)
+    # to (platform, platform_message_id) — platform IDs are globally unique.
     __table_args__ = (
         sa.UniqueConstraint(
-            "org_id",
             "platform",
             "platform_message_id",
-            name="uq_inbox_messages_org_platform_msg",
+            name="uq_inbox_messages_platform_msg",
         ),
     )

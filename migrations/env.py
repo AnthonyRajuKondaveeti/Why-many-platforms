@@ -19,6 +19,13 @@ import sys
 from logging.config import fileConfig
 from pathlib import Path
 
+# Load .env so DATABASE_URL and other vars are available when running locally
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ImportError:
+    pass
+
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -29,7 +36,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 # importable whether running via `alembic upgrade head` from the CLI or from
 # a programmatic call in the test suite.
 _repo_root = Path(__file__).resolve().parent.parent
-_social_api_root = _repo_root / "services" / "social-api"
+_social_api_root = _repo_root / "services" / "social_api"
 
 for _p in (_repo_root, _social_api_root):
     _p_str = str(_p)

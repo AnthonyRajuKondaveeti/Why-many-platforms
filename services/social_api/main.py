@@ -29,11 +29,21 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets as _stdlib_secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+# Load .env so os.environ has JWT_PUBLIC_KEY etc. for EnvProvider
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+except ImportError:
+    pass
 
 import redis.asyncio as aioredis
-from fastapi import Depends, FastAPI
+from fastapi import APIRouter as _APIRouter, Depends, FastAPI, Request
+from fastapi.responses import JSONResponse as _JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import make_asgi_app
 
@@ -42,6 +52,7 @@ from services.social_api.routers import (
     accounts_router,
     ai_suggestions_router,
     analytics_router,
+    conversation_router,
     health_router,
     inbox_router,
     leads_router,
@@ -51,6 +62,8 @@ from services.social_api.routers import (
 from shared.auth.middleware import get_current_claims
 from shared.core.eventbus.factory import get_event_bus
 from shared.db.session import init_db
+from shared.middleware.rate_limit import RateLimitMiddleware
+from shared.middleware.security_headers import SecurityHeadersMiddleware
 from shared.observability.logging import configure_logging
 from shared.observability.metrics import PrometheusMiddleware
 from shared.observability.tracing import TraceIdMiddleware, configure_tracing
@@ -151,6 +164,22 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Middleware execution order is LIFO — outermost in code = innermost at request time.
+    # Desired order (request → response):
+    #   SecurityHeaders → RateLimit → Prometheus → TraceId → routes
+
+    # Adds X-Content-Type-Options, X-Frame-Options, HSTS, CSP, Referrer-Policy.
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    # 100 requests / 60 s per client IP; health and metrics probes excluded.
+    app.add_middleware(
+        RateLimitMiddleware,
+        max_requests=100,
+        window_seconds=60,
+        key_prefix="rl:api",
+        excluded_paths=("/health/live", "/health/ready", "/metrics"),
+    )
+
     # Records http_request_duration_seconds for every request.
     app.add_middleware(PrometheusMiddleware, service_name="social-api")
 
@@ -159,6 +188,23 @@ def create_app() -> FastAPI:
 
     # ── Health probes (no /api/v1 prefix — stable across API version changes) ─
     app.include_router(health_router.router)
+
+    # ── LinkedIn webhook challenge (public — no JWT, no /api/v1 prefix) ───────
+    _li_wh = _APIRouter()
+
+    @_li_wh.get("/webhooks/linkedin")
+    async def _linkedin_webhook_challenge(request: Request) -> _JSONResponse:
+        import logging as _logging  # noqa: PLC0415
+        _log = _logging.getLogger("linkedin_webhook_challenge")
+        _log.warning(
+            "LinkedIn challenge hit: params=%s ua=%s",
+            dict(request.query_params),
+            request.headers.get("user-agent", ""),
+        )
+        challenge = request.query_params.get("challengeCode", "")
+        return _JSONResponse({"challengeCode": challenge})
+
+    app.include_router(_li_wh)
 
     # ── OAuth router (NO global JWT — callback is a public browser redirect) ──
     app.include_router(oauth_router.router, prefix="/api/v1")
@@ -186,6 +232,11 @@ def create_app() -> FastAPI:
         dependencies=_jwt,
     )
     app.include_router(
+        conversation_router.router,
+        prefix="/api/v1",
+        dependencies=_jwt,
+    )
+    app.include_router(
         leads_router.router,
         prefix="/api/v1",
         dependencies=_jwt,
@@ -202,10 +253,24 @@ def create_app() -> FastAPI:
     )
 
     # ── Prometheus metrics endpoint ───────────────────────────────────────────
-    # Mounted as a sub-application so it bypasses FastAPI middleware (no auth
-    # needed — /metrics is scraped internally by Prometheus, not exposed
-    # to the public internet).
-    app.mount("/metrics", make_asgi_app())
+    # Protected by a Bearer token checked with constant-time comparison.
+    # Set METRICS_BEARER_TOKEN in the environment. If unset, all requests are
+    # rejected (fail-closed) so an unconfigured deploy never leaks tenant data.
+    _metrics_token: bytes = os.environ.get("METRICS_BEARER_TOKEN", "").encode()
+    _prometheus_app = make_asgi_app()
+
+    async def _guarded_metrics(scope, receive, send) -> None:  # type: ignore[type-arg]
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers", []))
+            auth: bytes = headers.get(b"authorization", b"")
+            expected = b"Bearer " + _metrics_token
+            if not (_metrics_token and auth and _stdlib_secrets.compare_digest(auth, expected)):
+                from starlette.responses import Response as _Resp  # noqa: PLC0415
+                await _Resp(status_code=403)(scope, receive, send)
+                return
+        await _prometheus_app(scope, receive, send)
+
+    app.mount("/metrics", _guarded_metrics)
 
     return app
 

@@ -10,7 +10,34 @@ version: "3.9"
 #   docker compose -f docker-compose.yml -f infra/docker-compose.observability.yml up
 #                                     # with full observability stack
 
+# ── Shared Celery worker configuration ────────────────────────────────────────
+# Defined at the top level so YAML anchors work across all service definitions.
+# Each worker service merges this block with <<: *celery-common then adds its
+# own --queues and --concurrency flags.
+
+x-celery-common: &celery-common
+  build:
+    context: .
+    dockerfile: workers/Dockerfile
+  env_file: .env
+  environment:
+    CELERY_BROKER_URL: redis://redis:6379/1
+    CELERY_RESULT_BACKEND: redis://redis:6379/2
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    REDIS_URL: redis://redis:6379/0
+    EVENT_BUS_URL: redis://redis:6379/0
+    PYTHONPATH: /app
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
+
+  # ── Infrastructure ───────────────────────────────────────────────────────────
+
   postgres:
     image: pgvector/pgvector:pg16
     environment:
@@ -18,34 +45,41 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5432:5432"
+      - "5434:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 5s
       retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 5
+
+  # ── Application services ─────────────────────────────────────────────────────
 
   social-api:
     build:
       context: .
       dockerfile: services/social-api/Dockerfile
     ports:
-      - "8000:8000"
+      - "8010:8000"
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: disabled
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,13 +91,16 @@ services:
       context: .
       dockerfile: services/social-webhook/Dockerfile
     ports:
-      - "8001:8001"
+      - "8011:8001"
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     depends_on:
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
 
   ws-server:
@@ -71,43 +108,100 @@ services:
       context: .
       dockerfile: services/ws-server/Dockerfile
     ports:
-      - "8002:8002"
+      - "8012:8002"
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CORS_ALLOWED_ORIGINS: "*"
     depends_on:
       redis:
         condition: service_healthy
 
-  # ── Celery workers (per-queue) ─────────────────────────────────────────────
-  # In production use separate Deployments (see k8s/celery-workers/).
-  # Here all queues share one container for dev convenience.
-  # Override 'command' to start a single-queue worker (see workers/README.md).
-  celery-worker:
+  # ── Inbox EventBus consumer ──────────────────────────────────────────────────
+  # Bridges social.inbox.message_received Redis Stream → Celery inbox_queue.
+  # Runs as a standalone asyncio process — not a Celery worker.
+
+  inbox-consumer:
     build:
       context: .
       dockerfile: workers/Dockerfile
-    command: >
-      celery -A workers.celery.app worker
-        --loglevel=info
-        --queues=publishing_queue,ai_queue,inbox_queue,analytics_queue,token_refresh_queue
-        --concurrency=4
-        --prefetch-multiplier=1
+    command: python -m workers.consumers.inbox_consumer
     env_file: .env
     environment:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      EVENT_BUS_URL: redis://redis:6379/0
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
-  # ── Celery beat (scheduler) ────────────────────────────────────────────────
-  # Only ONE beat process must run — never scale this service horizontally.
+  # ── Celery workers — dedicated pool per queue group ──────────────────────────
+  #
+  # Isolation principle: each container owns exactly one queue group.
+  # A slow task in one pool cannot starve tasks in another pool.
+  #
+  # Queue / concurrency mapping (mirrors workers/celery/app.py):
+  #
+  #   celery-inbox       inbox_queue                    c=8   prefetch=4
+  #   celery-ai          ai_queue                       c=2   prefetch=1
+  #   celery-publishing  publishing_queue               c=4   prefetch=1
+  #   celery-background  analytics_queue                c=2   prefetch=1
+  #                      token_refresh_queue
+  #                      leads_queue
+  #
+  # In production, replace each service with a separate K8s Deployment
+  # using the same command flags (see k8s/celery-workers/).
+
+  # Latency-critical: every Instagram/Facebook/etc. message goes through here.
+  # prefetch=4 lets Celery keep all 8 slots saturated without long look-ahead.
+  celery-inbox:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=inbox_queue
+        --concurrency=8
+        --prefetch-multiplier=4
+
+  # GPU/API-bound: each slot may block for up to 15 s on OpenAI.
+  # concurrency=2 respects rate-limit headroom and avoids connection bursts.
+  celery-ai:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=ai_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # OAuth-signed platform posts — moderate concurrency, prefetch=1 for fairness.
+  celery-publishing:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=publishing_queue
+        --concurrency=4
+        --prefetch-multiplier=1
+
+  # Background / scheduled work: analytics pulls, token sweeps, CRM lead sync.
+  # Low concurrency — none of these are latency-sensitive.
+  celery-background:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=analytics_queue,token_refresh_queue,leads_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # ── Celery beat ──────────────────────────────────────────────────────────────
+  # Runs scheduled tasks (periodic). ONE instance only — never scale this.
+
   celery-beat:
     build:
       context: .
@@ -123,6 +217,8 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   postgres_data:
+  redis_data:

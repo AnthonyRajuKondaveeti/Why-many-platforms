@@ -5,7 +5,7 @@ import socketio
 
 from shared.core.eventbus.protocol import EventBus
 from shared.core.eventbus.schemas import (
-    TOPIC_INBOX_MESSAGE_RECEIVED,
+    TOPIC_INBOX_NEW_MESSAGE,
     PycoreEvent,
 )
 from shared.observability.logging import get_logger
@@ -60,8 +60,9 @@ async def run_inbox_consumer(
             room,
         )
 
+    # Stream key is "{topic}:ws-fanout" — must match partition_key used in inbox task.
     await event_bus.subscribe(
-        topics=[TOPIC_INBOX_MESSAGE_RECEIVED],
+        topics=[f"{TOPIC_INBOX_NEW_MESSAGE}:ws-fanout"],
         group=GROUP,
         consumer_name=consumer_name,
         handler=_handle_event,

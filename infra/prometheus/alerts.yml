@@ -87,19 +87,22 @@ groups:
           runbook: "https://docs.internal/runbooks/consumer-lag"
 
       # ── DLQ depth ─────────────────────────────────────────────────────────
-      # Any message in the DLQ means a task permanently failed.
-      # This fires immediately (for: 0m) — DLQ entries are always actionable.
+      # Any message written to the DLQ means a task permanently failed after
+      # max_retries. Fires on any new DLQ entries in the last 5 minutes.
+      # Uses the event_bus_dlq_total counter (incremented by _send_to_dlq) rather
+      # than event_bus_consumer_lag which is never set for DLQ streams.
       - alert: DlqDepthWarning
-        expr: event_bus_consumer_lag{topic=~".*:dlq"} > 0
+        expr: increase(event_bus_dlq_total[5m]) > 0
         for: 0m
         labels:
           severity: warning
           team: platform
         annotations:
-          summary: "Dead-letter queue has messages (topic={{ $labels.topic }})"
+          summary: "Dead-letter queue received messages (stream={{ $labels.stream }}, reason={{ $labels.reason }})"
           description: >
-            The dead-letter queue {{ $labels.topic }} contains {{ $value }}
-            message(s). Inspect and replay or delete after investigation.
+            {{ $value }} message(s) were moved to the dead-letter queue on
+            stream {{ $labels.stream }} in the last 5 minutes (reason: {{ $labels.reason }}).
+            Inspect and replay or delete after investigation.
           runbook: "https://docs.internal/runbooks/dlq-inspection"
 
   - name: pycore-connectors
@@ -149,6 +152,30 @@ groups:
             or the drain worker (drain_webhook_buffer beat task) may not be
             running. Check Redis connectivity and Celery beat health.
           runbook: "https://docs.internal/runbooks/webhook-buffer-depth"
+
+  - name: pycore-ai
+    interval: 60s
+    rules:
+
+      # ── AI token budget exhausted ──────────────────────────────────────────
+      # Fires the moment any org's monthly token budget is exhausted.
+      # for: 0m — fires immediately; budget exhaustion is always actionable.
+      # The alert auto-resolves at the start of the next month when the Redis
+      # key expires and the counter resets to zero.
+      - alert: AiBudgetExhaustedWarning
+        expr: increase(ai_budget_exhausted_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "AI token budget exhausted for one or more orgs"
+          description: >
+            {{ $value }} org(s) exhausted their monthly AI token budget in the last
+            5 minutes. Suggestion generation is disabled for affected orgs until the
+            next month. Check structured logs (ai_budget_exhausted) for org_id details.
+            Increase monthly_limit in org config or contact the tenant.
+          runbook: "https://docs.internal/runbooks/ai-budget-exhausted"
 
   - name: pycore-celery
     interval: 30s

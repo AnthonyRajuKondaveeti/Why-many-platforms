@@ -14,7 +14,6 @@ class Settings(BaseSettings):
     redis_url: str
 
     # JWT
-    jwt_secret_key: str
     jwt_algorithm: str = "RS256"
     jwt_access_token_expire_hours: int = 8
     jwt_refresh_token_expire_days: int = 30

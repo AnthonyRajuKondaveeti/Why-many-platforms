@@ -31,6 +31,14 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+# Load .env before any module reads os.environ (covers EnvProvider, SecretProvider, etc.)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+except ImportError:
+    pass
 
 import redis.asyncio as aioredis
 from fastapi import Depends, FastAPI

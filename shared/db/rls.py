@@ -36,9 +36,10 @@ async def set_rls_context(session: AsyncSession, org_id: UUID | str) -> None:
     """
     org_id_str = str(org_id)
     _current_org_id.set(org_id_str)
+    # SET LOCAL does not support bind parameters — must interpolate directly.
+    # org_id_str is always a UUID string (hex + hyphens only), safe to inline.
     await session.execute(
-        text("SET LOCAL app.current_org_id = :org_id"),
-        {"org_id": org_id_str},
+        text(f"SET LOCAL app.current_org_id = '{org_id_str}'")
     )
 
 

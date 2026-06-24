@@ -47,14 +47,16 @@ import asyncio
 import json
 import logging
 import os
+from datetime import UTC, datetime
 
 import redis.asyncio as aioredis
 from sqlalchemy import text
 
 from shared.core.eventbus.factory import get_event_bus
 from shared.core.eventbus.schemas import TOPIC_INBOX_MESSAGE_RECEIVED, PycoreEvent
-from shared.db.session import get_async_session, init_db
-from shared.observability.metrics import EVENT_BUS_CONSUMER_LAG
+from shared.db.session import get_async_session, init_db, is_db_initialized
+from workers.celery.async_setup import run_async
+from shared.observability.metrics import EVENT_BUS_CONSUMER_LAG, WEBHOOK_RECOVERY_FAILED_TOTAL
 from workers.celery.app import celery_app
 from workers.celery.base import CeleryBaseTask
 
@@ -63,9 +65,9 @@ logger = logging.getLogger(__name__)
 # ── SQL statements ────────────────────────────────────────────────────────────
 
 SELECT_SQL = text("""
-    SELECT id, org_id, platform, raw_payload, retry_count
+    SELECT id, org_id, platform, raw_payload, retry_count, received_at
     FROM webhook_buffer
-    WHERE processed = FALSE
+    WHERE processed = FALSE AND retry_count < :max_retries
     ORDER BY received_at ASC
     LIMIT 100
     FOR UPDATE SKIP LOCKED
@@ -84,11 +86,19 @@ UPDATE_ERROR_SQL = text("""
 """)
 
 COUNT_UNPROCESSED_SQL = text("""
-    SELECT COUNT(*) FROM webhook_buffer WHERE processed = FALSE
+    SELECT COUNT(*) FROM webhook_buffer WHERE processed = FALSE AND retry_count < :max_retries
+""")
+
+COUNT_DEAD_SQL = text("""
+    SELECT COUNT(*) FROM webhook_buffer WHERE processed = FALSE AND retry_count >= :max_retries
 """)
 
 # Dedup TTL — 24 hours (matches dedup.py DEDUP_TTL).
 _DEDUP_TTL = 86_400
+
+# Rows that have failed this many times are treated as dead letters and excluded
+# from recovery sweeps. A Prometheus gauge tracks the dead count for alerting.
+_MAX_RETRY_COUNT = 10
 
 
 # ── Celery task ───────────────────────────────────────────────────────────────
@@ -109,7 +119,7 @@ def process_webhook_buffer(self: CeleryBaseTask) -> dict:  # type: ignore[overri
     Never retried — the next beat invocation handles any remaining rows.
     """
     logger.info("webhook_recovery: starting sweep")
-    summary = asyncio.run(_async_recover())
+    summary = run_async(_async_recover())
     logger.info(
         "webhook_recovery: sweep complete processed=%s skipped=%s failed=%s",
         summary.get("processed", 0),
@@ -140,7 +150,8 @@ async def _async_recover() -> dict:
         await redis_client.aclose()
 
     # ── Step 2–4: Process buffered rows ───────────────────────────────────────
-    init_db(database_url=database_url)
+    if not is_db_initialized():
+        init_db(database_url=database_url, use_null_pool=True)
 
     # Re-open the redis client for dedup checks and EventBus publish.
     redis_client = aioredis.from_url(redis_url)
@@ -166,7 +177,7 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
         # a superuser.  SET LOCAL is transaction-scoped and reverts automatically.
         await session.execute(text("SET LOCAL row_security = OFF"))
 
-        rows_result = await session.execute(SELECT_SQL)
+        rows_result = await session.execute(SELECT_SQL, {"max_retries": _MAX_RETRY_COUNT})
         rows = rows_result.fetchall()
 
         for row in rows:
@@ -174,7 +185,11 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
             org_id = str(row[1])
             platform = str(row[2])
             raw_payload: dict = row[3] if isinstance(row[3], dict) else json.loads(row[3])
-            # retry_count = row[4]  # available if needed for logging
+            # retry_count = row[4]
+            received_at_dt = row[5]
+            received_at = (
+                received_at_dt.isoformat() if received_at_dt else datetime.now(UTC).isoformat()
+            )
 
             # ── a. Dedup check ────────────────────────────────────────────────
             # Use message_id from payload if available; fall back to row_id so
@@ -185,11 +200,14 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                 or str(row_id)
             )
             dedup_key = f"dedup:{platform}:{message_id}"
-            was_set = await redis_client.set(dedup_key, b"1", nx=True, ex=_DEDUP_TTL)
-            is_duplicate = was_set is None  # None → key already existed
 
-            if is_duplicate:
-                # Already processed on the hot path — just mark it done.
+            # Read-only EXISTS check — do NOT set the key here.
+            # Setting before publish caused permanent loss: a failed publish left
+            # the key set, so the next sweep treated the row as a duplicate and
+            # marked it processed without ever delivering the event.
+            already_processed = await redis_client.exists(dedup_key)
+            if already_processed:
+                # Already delivered on the live path — just mark buffer row done.
                 await session.execute(UPDATE_PROCESSED_SQL, {"id": row_id})
                 skipped += 1
                 logger.info(
@@ -208,6 +226,7 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                     "message_id": message_id,
                     "raw_payload": raw_payload,
                     "source": "webhook_buffer_recovery",
+                    "received_at": received_at,
                 },
             )
 
@@ -218,7 +237,8 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                     partition_key=org_id,
                 )
             except Exception as exc:  # noqa: BLE001
-                # ── d. Publish failed ─────────────────────────────────────────
+                # ── d. Publish failed — do NOT set dedup key ──────────────────
+                # Leaving the key unset allows the next sweep to retry delivery.
                 logger.warning(
                     "webhook_recovery.publish_failed row_id=%s platform=%s error_type=%s",
                     row_id,
@@ -232,7 +252,9 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                 failed += 1
                 continue
 
-            # ── c. Mark processed ─────────────────────────────────────────────
+            # ── c. Set dedup key AFTER successful publish ─────────────────────
+            await redis_client.set(dedup_key, b"1", nx=True, ex=_DEDUP_TTL)
+
             await session.execute(UPDATE_PROCESSED_SQL, {"id": row_id})
             processed += 1
             logger.info(
@@ -242,16 +264,31 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                 org_id,
             )
 
-        # ── Step 4: Update consumer lag gauge ─────────────────────────────────
-        remaining_result = await session.scalar(COUNT_UNPROCESSED_SQL)
+        # ── Step 4: Update consumer lag gauges ────────────────────────────────
+        remaining_result = await session.scalar(
+            COUNT_UNPROCESSED_SQL, {"max_retries": _MAX_RETRY_COUNT}
+        )
         remaining = int(remaining_result or 0)
-
         EVENT_BUS_CONSUMER_LAG.labels(topic="webhook_buffer", group="recovery").set(remaining)
 
+        dead_result = await session.scalar(COUNT_DEAD_SQL, {"max_retries": _MAX_RETRY_COUNT})
+        dead_count = int(dead_result or 0)
+        if dead_count > 0:
+            logger.error(
+                "webhook_recovery.dead_letter_rows count=%d max_retries=%d — manual intervention required",
+                dead_count,
+                _MAX_RETRY_COUNT,
+            )
+        EVENT_BUS_CONSUMER_LAG.labels(topic="webhook_buffer_dead", group="recovery").set(dead_count)
+
         logger.info(
-            "webhook_recovery.gauge_set topic=webhook_buffer remaining=%d",
+            "webhook_recovery.gauge_set topic=webhook_buffer remaining=%d dead=%d",
             remaining,
+            dead_count,
         )
+
+    if failed > 0:
+        WEBHOOK_RECOVERY_FAILED_TOTAL.labels(reason="publish_failed").inc(failed)
 
     return {
         "status": "ok",
