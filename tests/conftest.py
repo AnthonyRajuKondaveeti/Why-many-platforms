@@ -103,23 +103,17 @@ _TEST_DB_URL_SYNC: str = _TEST_DB_URL_ASYNC.replace(
 _PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 
 
-# ── Event loop ────────────────────────────────────────────────────────────────
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Session-scoped event loop.
-
-    Required by pytest-asyncio < 0.23 to allow session-scoped async fixtures.
-    If you are on pytest-asyncio >= 0.23, set ``asyncio_mode = "auto"`` and
-    ``loop_scope = "session"`` on the db_engine fixture instead.
-    """
-    policy = asyncio.get_event_loop_policy()
-    loop = policy.new_event_loop()
-    yield loop
-    loop.close()
-
-
 # ── Database engine (session scope) ───────────────────────────────────────────
+#
+# Session-scoped async fixtures (db_engine below) are supported via
+# asyncio_default_fixture_loop_scope = "session" in pyproject.toml
+# ([tool.pytest.ini_options]) — the installed pytest-asyncio (>=0.24) ignores
+# a hand-rolled `event_loop` fixture (this file used to define one; removed —
+# it was written for pytest-asyncio < 0.23 and its presence alongside 0.24's
+# own loop-scope handling caused session-scoped async fixtures to bind to a
+# different event loop than individual test functions, raising "another
+# operation is in progress" / "Event loop is closed" as soon as more than one
+# test used db_engine/db_session in the same run).
 
 @pytest_asyncio.fixture(scope="session")
 async def db_engine():
@@ -142,8 +136,31 @@ async def db_engine():
     alembic_cfg = AlembicConfig(str(_migrations_dir / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_migrations_dir))
     alembic_cfg.set_main_option("sqlalchemy.url", _TEST_DB_URL_SYNC)
-    # Programmatic upgrade — equivalent to `alembic upgrade head`
-    alembic_command.upgrade(alembic_cfg, "head")
+    # migrations/env.py ignores the sqlalchemy.url set above — it
+    # unconditionally reads os.environ["DATABASE_URL"] itself (and calls its
+    # own load_dotenv(), which only fills in variables that aren't already
+    # set). Whenever a .env file is present (any normal local checkout),
+    # migrations would otherwise silently run against .env's DATABASE_URL —
+    # the real dev database — instead of this fixture's freshly-created,
+    # isolated test database. Setting it explicitly here, before .env can be
+    # loaded, ensures env.py picks up the correct per-test-run database.
+    _prev_database_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = _TEST_DB_URL_ASYNC
+    # Programmatic upgrade — equivalent to `alembic upgrade head`.
+    # migrations/env.py is async-native (asyncio.run() inside
+    # run_migrations_online()). This fixture is itself an async fixture
+    # running under pytest-asyncio's event loop (asyncio_mode="auto" in
+    # pyproject.toml), so calling alembic_command.upgrade() directly here
+    # raises "asyncio.run() cannot be called from a running event loop".
+    # Running it in a worker thread (no event loop of its own) avoids the
+    # conflict without touching migrations/env.py or any app code.
+    try:
+        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "head")
+    finally:
+        if _prev_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = _prev_database_url
 
     # ── 3. Create async engine ───────────────────────────────────────────────
     engine = create_async_engine(_TEST_DB_URL_ASYNC, echo=False)
@@ -369,6 +386,8 @@ def mock_secret_provider(rsa_test_keypair):
             # Instagram credentials (used in connector tests)
             "INSTAGRAM_CLIENT_SECRET": "test_instagram_client_secret",
             "INSTAGRAM_APP_SECRET": "test_instagram_app_secret",
+            # Facebook credentials (used in connector tests)
+            "FACEBOOK_CLIENT_SECRET": "test_facebook_client_secret",
         }
 
         async def get(self, key: str) -> str:

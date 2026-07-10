@@ -28,6 +28,7 @@ from typing import Any
 import redis.asyncio
 
 from shared.core.eventbus.schemas import PycoreEvent
+from shared.observability.metrics import EVENT_BUS_DLQ_TOTAL
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,8 @@ class RedisStreamsEventBus:
         *,
         batch_size: int = 10,
         claim_interval_ms: int = 60_000,
+        stream_maxlen: int = 10_000,
+        group_start_id: str = "0",
     ) -> None:
         """Initialise the event bus.
 
@@ -69,14 +72,41 @@ class RedisStreamsEventBus:
             consumer: Consumer identity within the group. Should be unique per
                 process/replica (e.g. ``f"{socket.gethostname()}-{os.getpid()}``).
             batch_size: Maximum number of messages to fetch per XREADGROUP call.
-            claim_interval_ms: (reserved for future XAUTOCLAIM use) Milliseconds
-                after which idle pending entries may be claimed by another consumer.
+            claim_interval_ms: Milliseconds after which idle pending entries are
+                claimed from dead consumers via XAUTOCLAIM. Requires Redis ≥ 6.2.
+            stream_maxlen: Approximate maximum number of entries per stream.
+                Applied on every XADD with the ``~`` modifier to prevent OOM.
+            group_start_id: Position used the FIRST time a consumer group is
+                created for a given stream key (subscribe()/_ensure_group() is a
+                no-op via BUSYGROUP on every call after that — this id never
+                takes effect again for that stream).
+                ``"0"`` (default) — replay whatever is already in the stream
+                (bounded by stream_maxlen). Required for per-tenant partitioned
+                streams (topic:org_id), where the group is created lazily on
+                whatever poll/rescan first discovers that org's stream. Because
+                the stream itself is auto-created by the org's *first* XADD,
+                using ``"$"`` here means "start past the tail at discovery time"
+                — which silently and permanently drops every message the org
+                published between stream creation and discovery, since a group
+                created after those entries never sees them via XREADGROUP ">"
+                and there is no pending-entry fallback for entries that predate
+                the group. "0" is always safe for a first-time group creation:
+                there is no prior consumer that could have already processed
+                (and would now reprocess) anything.
+                ``"$"`` — consume only messages arriving after group creation.
+                Only correct when the caller can guarantee the group is created
+                before the stream can receive its first write (i.e. no
+                discovery race), e.g. a single well-known non-partitioned topic
+                whose group is provisioned at service startup before publishers
+                are enabled.
         """
         self._redis = redis_client
         self._group = group
         self._consumer = consumer
         self._batch_size = batch_size
         self._claim_interval_ms = claim_interval_ms
+        self._stream_maxlen = stream_maxlen
+        self._group_start_id = group_start_id
 
     # ── Publish ───────────────────────────────────────────────────────────────
 
@@ -110,7 +140,9 @@ class RedisStreamsEventBus:
             "org_id": event.org_id,
         }
 
-        raw_msg_id = await self._redis.xadd(stream_key, entry_fields)  # type: ignore[arg-type]
+        raw_msg_id = await self._redis.xadd(  # type: ignore[arg-type]
+            stream_key, entry_fields, maxlen=self._stream_maxlen, approximate=True
+        )
         msg_id = _normalise_msg_id(raw_msg_id)
 
         # IMPORTANT: payload is intentionally absent from this log call.
@@ -191,6 +223,11 @@ class RedisStreamsEventBus:
                 await self._read_and_process(
                     stream_keys, _group, _consumer, "0", 0, max_retries, handler
                 )
+                # Pass 3: claim orphaned PEL entries from dead consumers (XAUTOCLAIM)
+                for stream_key in stream_keys:
+                    await self._autoclaim_idle(
+                        stream_key, _group, _consumer, max_retries, handler
+                    )
         except asyncio.CancelledError:
             logger.debug(
                 "EventBus.subscribe: task cancelled, group=%s consumer=%s",
@@ -199,10 +236,73 @@ class RedisStreamsEventBus:
             )
             raise
 
+    async def _autoclaim_idle(
+        self,
+        stream_key: str,
+        group: str,
+        consumer: str,
+        max_retries: int,
+        handler: Callable[[PycoreEvent], Awaitable[None]],
+    ) -> None:
+        """Claim and reprocess PEL entries idle ≥ claim_interval_ms from dead consumers.
+
+        Uses XAUTOCLAIM (Redis ≥ 6.2). Silently skipped on older Redis versions
+        so deployments without XAUTOCLAIM support degrade gracefully instead of
+        crashing the subscribe loop.
+
+        Loops until XAUTOCLAIM returns next_id == "0-0" (no more orphaned entries)
+        so a large PEL backlog from a dead consumer is fully drained in one pass
+        rather than being processed batch_size entries per subscribe iteration.
+        """
+        start_id = "0-0"
+        try:
+            while True:
+                result = await self._redis.xautoclaim(
+                    stream_key,
+                    group,
+                    consumer,
+                    min_idle_time=self._claim_interval_ms,
+                    start_id=start_id,
+                    count=self._batch_size,
+                )
+                # redis-py ≥ 4.3 returns (next_id, [(msg_id, fields), ...], [deleted_ids])
+                if not isinstance(result, (list, tuple)) or len(result) < 2:
+                    break
+                next_id_raw, entries, *_ = result
+                entries = entries or []
+                for msg_id_raw, fields in entries:
+                    msg_id = _normalise_msg_id(msg_id_raw)
+                    await self._process_entry(
+                        stream_key, msg_id, fields, handler, max_retries
+                    )
+                # "0-0" means no more orphaned entries beyond this cursor position.
+                next_id = _normalise_msg_id(next_id_raw) if next_id_raw else "0-0"
+                if not entries or next_id == "0-0":
+                    break
+                start_id = next_id
+        except redis.asyncio.ResponseError as exc:
+            # Redis < 6.2 raises ResponseError for unknown commands — degrade gracefully.
+            exc_str = str(exc)
+            if "ERR" in exc_str or "unknown command" in exc_str.lower():
+                logger.debug(
+                    "EventBus._autoclaim_idle: XAUTOCLAIM not supported (Redis < 6.2), "
+                    "skipping stream=%s",
+                    stream_key,
+                )
+            else:
+                raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "EventBus._autoclaim_idle: failed stream=%s error=%s",
+                stream_key, type(exc).__name__,
+            )
+
     async def _ensure_group(self, stream_key: str, group: str) -> None:
         """Create consumer group if it does not exist; silently ignore BUSYGROUP."""
         try:
-            await self._redis.xgroup_create(stream_key, group, id="$", mkstream=True)
+            await self._redis.xgroup_create(
+                stream_key, group, id=self._group_start_id, mkstream=True
+            )
             logger.debug("EventBus: created consumer group=%s stream=%s", group, stream_key)
         except redis.asyncio.ResponseError as exc:
             if "BUSYGROUP" in str(exc):
@@ -220,7 +320,14 @@ class RedisStreamsEventBus:
         max_retries: int,
         handler: Callable[[PycoreEvent], Awaitable[None]],
     ) -> None:
-        """Issue one XREADGROUP call and process all returned entries."""
+        """Issue one XREADGROUP call and process all returned entries.
+
+        For the pending re-delivery pass (read_id="0"), delivery counts are
+        batch-fetched with one XPENDING RANGE call per stream rather than one
+        call per entry, reducing Redis round-trips from O(N) to O(streams).
+        New messages (read_id=">") always have delivery_count=1 so no lookup
+        is needed.
+        """
         streams_arg: dict[Any, Any] = {key: read_id for key in stream_keys}
         messages = await self._redis.xreadgroup(
             group,
@@ -233,9 +340,34 @@ class RedisStreamsEventBus:
             return
         for stream_key_raw, entries in messages:
             stream_key = _normalise_msg_id(stream_key_raw)  # may be bytes
+            if not entries:
+                continue
+
+            # Batch-fetch delivery counts for the pending re-delivery pass.
+            # New messages arrive with delivery_count=1 (no PEL entry yet).
+            delivery_counts: dict[str, int] = {}
+            if read_id != ">":
+                msg_ids = [_normalise_msg_id(e[0]) for e in entries]
+                try:
+                    pending_batch = await self._redis.xpending_range(
+                        stream_key,
+                        self._group,
+                        min=msg_ids[0],
+                        max=msg_ids[-1],
+                        count=len(msg_ids),
+                    )
+                    for pi in pending_batch:
+                        pid = _normalise_msg_id(pi["message_id"])
+                        delivery_counts[pid] = int(pi["times_delivered"])
+                except Exception:
+                    pass  # Fall back to per-entry _get_delivery_count in _process_entry
+
             for msg_id_raw, fields in entries:
                 msg_id = _normalise_msg_id(msg_id_raw)
-                await self._process_entry(stream_key, msg_id, fields, handler, max_retries)
+                preloaded = delivery_counts.get(msg_id) if read_id != ">" else 1
+                await self._process_entry(
+                    stream_key, msg_id, fields, handler, max_retries, preloaded
+                )
 
     # ── Entry processing ──────────────────────────────────────────────────────
 
@@ -246,6 +378,7 @@ class RedisStreamsEventBus:
         fields: dict[bytes | str, bytes | str],
         handler: Callable[[PycoreEvent], Awaitable[None]],
         max_retries: int,
+        preloaded_delivery_count: int | None = None,
     ) -> None:
         """Process a single stream entry: route to handler or DLQ.
 
@@ -258,10 +391,15 @@ class RedisStreamsEventBus:
             fields: The raw dict of field bytes from the stream entry.
             handler: The async event handler to call on success.
             max_retries: Maximum delivery count before routing to DLQ.
+            preloaded_delivery_count: Delivery count pre-fetched by _read_and_process
+                in a batch XPENDING call. When provided, skips the per-entry lookup.
         """
         msg_id_str = _normalise_msg_id(msg_id)
 
-        delivery_count = await self._get_delivery_count(stream_key, msg_id_str)
+        if preloaded_delivery_count is not None:
+            delivery_count = preloaded_delivery_count
+        else:
+            delivery_count = await self._get_delivery_count(stream_key, msg_id_str)
 
         # Extract event metadata for safe logging (no payload).
         raw_event_type = fields.get(b"event_type") or fields.get("event_type") or b""
@@ -345,11 +483,14 @@ class RedisStreamsEventBus:
         dlq_fields["original_stream"] = stream_key
         dlq_fields["original_id"] = msg_id_str
 
-        await self._redis.xadd(dlq_key, dlq_fields)  # type: ignore[arg-type]
+        await self._redis.xadd(dlq_key, dlq_fields, maxlen=1000, approximate=True)  # type: ignore[arg-type]
         await self._redis.xack(stream_key, self._group, msg_id_str)
 
-        # WARNING-level log is safe: no payload included.
-        logger.warning(
+        EVENT_BUS_DLQ_TOTAL.labels(stream=stream_key, reason=reason).inc()
+
+        # ERROR-level so log aggregation (Loki/Datadog) can alert on dlq growth.
+        # No payload included — only safe metadata fields.
+        logger.error(
             "EventBus.DLQ: event_type=%s delivery_count=%d stream=%s msg_id=%s "
             "dlq_stream=%s reason=%s",
             event_type_str,

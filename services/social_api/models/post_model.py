@@ -34,7 +34,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from shared.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
-from shared.db.enums import PlatformType, PostStatus
+from shared.db.enums import PlatformType, PostStatus, PostType
 
 
 class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -53,12 +53,12 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         comment="Account used to publish. NULL if the account was later deleted.",
     )
     platform: Mapped[str] = mapped_column(
-        sa.Enum(PlatformType, name="platform_type", create_type=False),
+        sa.Enum(PlatformType, name="platform_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         comment="Target platform. Denormalised from connected_account for query convenience.",
     )
     status: Mapped[str] = mapped_column(
-        sa.Enum(PostStatus, name="post_status", create_type=False),
+        sa.Enum(PostStatus, name="post_status", create_type=False, values_callable=lambda x: [e.value for e in x]),
         nullable=False,
         server_default=sa.text("'draft'"),
         comment="draft | scheduled | publishing | published | failed",
@@ -74,6 +74,31 @@ class Post(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         JSONB,
         nullable=True,
         comment='JSONB array of CDN URLs: ["https://cdn.../img1.jpg", ...]. NULL = text-only post.',
+    )
+
+    post_type: Mapped[str] = mapped_column(
+        sa.Enum(PostType, name="post_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
+        nullable=False,
+        server_default=sa.text("'post'"),
+        comment="post | reply — determines publishing path in the worker.",
+    )
+    platform_options: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="Platform-specific options supplied at creation (e.g. first_comment, tags).",
+    )
+
+    # ── Reply routing ─────────────────────────────────────────────────────────
+    thread_id: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Platform thread/conversation ID. Required for reply posts so the worker knows what to reply to.",
+    )
+    in_reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("inbox_messages.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="FK to the inbox_message that triggered this reply. NULL for original posts.",
     )
 
     # ── Scheduling ───────────────────────────────────────────────────────────

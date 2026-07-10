@@ -16,7 +16,12 @@ def validate_signature(
     """Return True if the HMAC-SHA256 signature is valid.
 
     Uses hmac.compare_digest for constant-time comparison — no timing oracle.
+    Returns False immediately when secret is empty so a misconfigured deployment
+    fails closed rather than accepting any request whose HMAC was computed with
+    an empty key.
     """
+    if not secret:
+        return False
     if not signature_header.startswith("sha256="):
         return False
 

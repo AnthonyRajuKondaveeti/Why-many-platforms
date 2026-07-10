@@ -1,4 +1,20 @@
-"""Circuit breaker with closed/open/half-open states. Phase 0."""
+"""Circuit breaker with closed/open/half-open states. Phase 0.
+
+.. deprecated::
+    This is an in-process, single-instance circuit breaker. State is NOT shared
+    across Celery workers. Use ``shared.connectors.circuit_breaker.RedisCircuitBreaker``
+    for all production code. Importing this module in a service will silently break
+    cross-worker state sharing.
+"""
+import warnings
+
+warnings.warn(
+    "shared.core.circuit_breaker is deprecated. "
+    "Use shared.connectors.circuit_breaker.RedisCircuitBreaker instead. "
+    "This in-process breaker does not share state across workers.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 import time
 from dataclasses import dataclass, field

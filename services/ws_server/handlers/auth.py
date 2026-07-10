@@ -82,7 +82,7 @@ def register_auth_handlers(sio: socketio.AsyncServer) -> None:
         await sio.enter_room(sid, room, namespace=NAMESPACE)
         await sio.save_session(sid, {"org_id": org_id}, namespace=NAMESPACE)
 
-        WS_CONNECTED_SESSIONS.labels(org_id=org_id).inc()
+        WS_CONNECTED_SESSIONS.inc()
         logger.info("ws.connect sid=%s org_id=%s room=%s", sid, org_id, room)
 
     @sio.event(namespace=NAMESPACE)
@@ -91,7 +91,7 @@ def register_auth_handlers(sio: socketio.AsyncServer) -> None:
         session = await sio.get_session(sid, namespace=NAMESPACE)
         org_id = session.get("org_id", "unknown") if session else "unknown"
 
-        WS_CONNECTED_SESSIONS.labels(org_id=org_id).dec()
+        WS_CONNECTED_SESSIONS.dec()
         logger.info(
             "ws.disconnect action=ws.disconnect sid=%s org_id=%s",
             sid,

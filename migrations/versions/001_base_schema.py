@@ -44,7 +44,14 @@ alembic_version row in the same connection state it expects.
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, ENUM as PG_ENUM, JSONB, UUID
+
+# Pre-declare enum references so SQLAlchemy never tries to CREATE TYPE itself.
+# The types are created manually via op.execute() below.
+_platform_type = PG_ENUM(name="platform_type", create_type=False)
+_post_status = PG_ENUM(name="post_status", create_type=False)
+_message_type = PG_ENUM(name="message_type", create_type=False)
+_message_status = PG_ENUM(name="message_status", create_type=False)
 
 # ── Revision metadata ────────────────────────────────────────────────────────
 revision = "001"
@@ -112,19 +119,24 @@ def _add_appendonly_policies(table: str) -> None:
 def upgrade() -> None:
     conn = op.get_bind()
 
-    # ── Safety check: app account must NOT be superuser ──────────────────────
-    conn.execute(sa.text("""
-        DO $$
-        BEGIN
-            IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
-                RAISE EXCEPTION
-                    'Migration safety check failed: app service account (%) '
-                    'must NOT be superuser. Create a non-superuser role for '
-                    'the application and re-run migrations.',
-                    current_user;
-            END IF;
-        END $$
-    """))
+    # ── Safety check: app account must NOT be superuser (skipped in dev) ────
+    # In production (ENVIRONMENT=production) this blocks superuser connections
+    # to enforce RLS. In local dev the default postgres user is superuser and
+    # also needed to install extensions, so the check is skipped.
+    import os as _os
+    if _os.getenv("ENVIRONMENT", "development").lower() in ("production", "staging"):
+        conn.execute(sa.text("""
+            DO $$
+            BEGIN
+                IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+                    RAISE EXCEPTION
+                        'Migration safety check failed: app service account (%) '
+                        'must NOT be superuser. Create a non-superuser role for '
+                        'the application and re-run migrations.',
+                        current_user;
+                END IF;
+            END $$
+        """))
 
     # ── Extensions ───────────────────────────────────────────────────────────
     op.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
@@ -215,7 +227,7 @@ def upgrade() -> None:
         sa.Column("user_id", UUID(as_uuid=True), nullable=False),
         sa.Column(
             "platform",
-            sa.Enum(name="platform_type", create_type=False),
+            _platform_type,
             nullable=False,
         ),
         sa.Column("platform_user_id", sa.Text, nullable=False),
@@ -271,12 +283,12 @@ def upgrade() -> None:
         ),
         sa.Column(
             "platform",
-            sa.Enum(name="platform_type", create_type=False),
+            _platform_type,
             nullable=False,
         ),
         sa.Column(
             "status",
-            sa.Enum(name="post_status", create_type=False),
+            _post_status,
             nullable=False,
             server_default=sa.text("'draft'"),
         ),
@@ -326,17 +338,17 @@ def upgrade() -> None:
         ),
         sa.Column(
             "platform",
-            sa.Enum(name="platform_type", create_type=False),
+            _platform_type,
             nullable=False,
         ),
         sa.Column(
             "message_type",
-            sa.Enum(name="message_type", create_type=False),
+            _message_type,
             nullable=False,
         ),
         sa.Column(
             "status",
-            sa.Enum(name="message_status", create_type=False),
+            _message_status,
             nullable=False,
             server_default=sa.text("'unread'"),
         ),
@@ -385,7 +397,7 @@ def upgrade() -> None:
         ),
         sa.Column(
             "platform",
-            sa.Enum(name="platform_type", create_type=False),
+            _platform_type,
             nullable=True,
         ),
         sa.Column("sender_platform_id", sa.Text, nullable=True),

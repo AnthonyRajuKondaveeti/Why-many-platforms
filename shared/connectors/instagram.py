@@ -13,6 +13,30 @@ Security rules
   API-level failures.
 • TokenPair fields are never logged — the class __repr__ redacts them.
 • The httpx.AsyncClient is injected at construction for testability.
+• Access tokens are passed via ``Authorization: Bearer`` header, NOT as URL
+  query parameters, so they do not appear in httpx request logs or server
+  access logs.
+
+Bearer vs query-param: which endpoints require query-param
+──────────────────────────────────────────────────────────
+Three OAuth token-exchange calls cannot use Bearer because they either have
+no token yet or are the Meta-defined endpoints that only accept the token as
+a query parameter per their published spec:
+
+  1. _fetch_short_lived_token  → POST api.instagram.com/oauth/access_token
+       No token exists yet; uses client_id + client_secret + code in the
+       form body.  Not applicable.
+
+  2. _fetch_long_lived_token   → GET graph.instagram.com/v20.0/access_token
+       Meta's ig_exchange_token endpoint requires ``access_token=`` as a
+       query parameter.  Authorization: Bearer is not accepted here.
+
+  3. refresh_token             → GET graph.instagram.com/v20.0/refresh_access_token
+       Meta's ig_refresh_token endpoint requires ``access_token=`` as a
+       query parameter.  Authorization: Bearer is not accepted here.
+
+All other Graph API calls (messaging, publishing, comments, analytics, /me)
+use ``Authorization: Bearer`` exclusively.
 
 Rate limiting (Instagram Graph API)
 • Standard limit: 200 calls/hour/token.
@@ -47,7 +71,7 @@ logger = logging.getLogger(__name__)
 # ── Instagram Graph API constants ─────────────────────────────────────────────
 
 _GRAPH_BASE = "https://graph.instagram.com/v20.0"
-_AUTH_URL = "https://api.instagram.com/oauth/authorize"
+_AUTH_URL = "https://www.instagram.com/oauth/authorize"
 _TOKEN_URL = "https://api.instagram.com/oauth/access_token"
 _EXCHANGE_URL = f"{_GRAPH_BASE}/access_token"       # ig_exchange_token
 _REFRESH_URL = f"{_GRAPH_BASE}/refresh_access_token"  # ig_refresh_token
@@ -116,6 +140,7 @@ class InstagramConnector:
             scopes = [
                 "instagram_business_basic",
                 "instagram_business_manage_messages",
+                "instagram_business_manage_comments",
             ]
         params = {
             "client_id": self._client_id,
@@ -333,10 +358,7 @@ class InstagramConnector:
         user_id = token_pair.platform_user_id
 
         # Step 1: Create media container
-        create_params: dict[str, Any] = {
-            "caption": request.content,
-            "access_token": token_pair.access_token,
-        }
+        create_params: dict[str, Any] = {"caption": request.content}
         if request.media_urls:
             create_params["image_url"] = request.media_urls[0]
             create_params["media_type"] = "IMAGE"
@@ -348,6 +370,7 @@ class InstagramConnector:
             create_resp = await self._http.post(
                 f"{_GRAPH_BASE}/{user_id}/media",
                 params=create_params,
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err(
@@ -372,10 +395,8 @@ class InstagramConnector:
         try:
             pub_resp = await self._http.post(
                 f"{_GRAPH_BASE}/{user_id}/media_publish",
-                params={
-                    "creation_id": creation_id,
-                    "access_token": token_pair.access_token,
-                },
+                params={"creation_id": creation_id},
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err(
@@ -416,10 +437,8 @@ class InstagramConnector:
         try:
             resp = await self._http.get(
                 f"{_GRAPH_BASE}/{user_id}/conversations",
-                params={
-                    "fields": "messages{id,created_time,from,message}",
-                    "access_token": token_pair.access_token,
-                },
+                params={"fields": "messages{id,created_time,from,message}"},
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err(
@@ -470,10 +489,8 @@ class InstagramConnector:
         try:
             resp = await self._http.get(
                 f"{_GRAPH_BASE}/{post_id}/comments",
-                params={
-                    "fields": "id,text,timestamp,from",
-                    "access_token": token_pair.access_token,
-                },
+                params={"fields": "id,text,timestamp,from"},
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err(
@@ -509,6 +526,44 @@ class InstagramConnector:
         comments.sort(key=lambda m: m.received_at, reverse=True)
         return ConnectorResult.ok(comments)
 
+    async def send_dm(
+        self,
+        account_id: str,
+        token_pair: TokenPair,
+        recipient_id: str,
+        content: str,
+    ) -> ConnectorResult[str]:
+        """Send an Instagram Direct Message via the Messaging API.
+
+        Uses POST /{ig-user-id}/messages — distinct from the comment reply
+        endpoint.  recipient_id is the sender's Instagram-scoped user ID
+        (stored on InboxMessage.sender_platform_id).
+        """
+        user_id = token_pair.platform_user_id
+        try:
+            resp = await self._http.post(
+                f"{_GRAPH_BASE}/{user_id}/messages",
+                json={
+                    "recipient": {"id": recipient_id},
+                    "message": {"text": content},
+                },
+                headers=self._bearer_headers(token_pair.access_token),
+            )
+        except httpx.RequestError as exc:
+            return ConnectorResult.err("network_error", f"send_dm failed: {type(exc).__name__}")
+
+        if resp.status_code == 429:
+            retry_after, remaining = self._parse_rate_limit(resp)
+            return ConnectorResult.err(
+                "rate_limited", "rate limited",
+                retry_after=retry_after, rate_limit_remaining=remaining,
+            )
+
+        if resp.status_code not in (200, 201):
+            return ConnectorResult.err("platform_error", f"send_dm returned {resp.status_code}")
+
+        return ConnectorResult.ok(resp.json().get("message_id", ""))
+
     async def reply(
         self,
         account_id: str,
@@ -516,14 +571,12 @@ class InstagramConnector:
         thread_id: str,
         content: str,
     ) -> ConnectorResult[str]:
-        """Post a reply to a comment or DM thread."""
+        """Post a reply to an Instagram comment thread."""
         try:
             resp = await self._http.post(
                 f"{_GRAPH_BASE}/{thread_id}/replies",
-                params={
-                    "message": content,
-                    "access_token": token_pair.access_token,
-                },
+                params={"message": content},
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err("network_error", f"reply failed: {type(exc).__name__}")
@@ -552,10 +605,8 @@ class InstagramConnector:
         try:
             resp = await self._http.get(
                 f"{_GRAPH_BASE}/{post_id}/insights",
-                params={
-                    "metric": "reach,impressions,likes_count,comments_count,shares,saved",
-                    "access_token": token_pair.access_token,
-                },
+                params={"metric": "reach,impressions,likes_count,comments_count,shares,saved"},
+                headers=self._bearer_headers(token_pair.access_token),
             )
         except httpx.RequestError as exc:
             return ConnectorResult.err(
@@ -635,12 +686,23 @@ class InstagramConnector:
 
     # ── Private helpers ────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _bearer_headers(access_token: str) -> dict[str, str]:
+        """Return the Authorization header for Graph API calls.
+
+        All Graph API endpoints (messaging, publishing, comments, analytics,
+        /me) accept Bearer tokens.  The three OAuth token-exchange endpoints
+        do not — see module docstring for the full list.
+        """
+        return {"Authorization": f"Bearer {access_token}"}
+
     async def _fetch_basic_profile(self, access_token: str) -> tuple[str, str | None]:
         """Fetch platform_user_id and username from /me (best-effort)."""
         try:
             resp = await self._http.get(
                 f"{_GRAPH_BASE}/me",
-                params={"fields": "id,username", "access_token": access_token},
+                params={"fields": "id,username"},
+                headers=self._bearer_headers(access_token),
             )
             if resp.status_code == 200:
                 body = resp.json()

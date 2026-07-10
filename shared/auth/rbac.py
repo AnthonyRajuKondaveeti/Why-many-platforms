@@ -80,6 +80,9 @@ class Permission(enum.StrEnum):
     MANAGE_TEAM = "manage_team"
     """Invite, remove, and change roles for team members."""
 
+    MANAGE_KNOWLEDGE_BASE = "manage_knowledge_base"
+    """Upload, delete, and reindex knowledge base documents."""
+
 
 # ── Role → Permission mapping ─────────────────────────────────────────────────
 
@@ -94,6 +97,7 @@ role_permissions: dict[Role, frozenset[Permission]] = {
         Permission.VIEW_ANALYTICS,
         Permission.MANAGE_ACCOUNTS,
         Permission.VIEW_LEADS,
+        Permission.MANAGE_KNOWLEDGE_BASE,
         # MANAGE_TEAM intentionally excluded: only OWNER can manage team
     }),
     Role.AGENT: frozenset({

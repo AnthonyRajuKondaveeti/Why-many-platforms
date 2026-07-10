@@ -3,12 +3,21 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+except ImportError:
+    pass
 
 import redis.asyncio as aioredis
 import socketio
 from fastapi import FastAPI
 
 from services.ws_server.consumers.inbox_consumer import run_inbox_consumer
+from services.ws_server.consumers.kb_consumer import run_kb_consumer
+from services.ws_server.consumers.suggestion_consumer import run_suggestion_consumer
 from services.ws_server.handlers.auth import register_auth_handlers
 from services.ws_server.handlers.inbox import register_inbox_handlers
 from services.ws_server.settings import Settings
@@ -28,7 +37,7 @@ def create_app() -> tuple[socketio.AsyncServer, socketio.ASGIApp]:
     sio = socketio.AsyncServer(
         async_mode="asgi",
         client_manager=mgr,
-        cors_allowed_origins="*",
+        cors_allowed_origins=settings.cors_allowed_origins,
     )
 
     register_auth_handlers(sio)
@@ -38,6 +47,9 @@ def create_app() -> tuple[socketio.AsyncServer, socketio.ASGIApp]:
     async def lifespan(app: FastAPI):  # type: ignore[type-arg]
         configure_logging(service_name="ws-server", level=settings.log_level)
         configure_tracing(service_name="ws-server")
+
+        from shared.db.session import init_db
+        init_db(database_url=settings.database_url)
 
         # Create a dedicated Redis pool for the EventBus (separate from the
         # Socket.IO pub/sub adapter pool so they don't compete for connections).
@@ -63,19 +75,31 @@ def create_app() -> tuple[socketio.AsyncServer, socketio.ASGIApp]:
                 node_id=settings.node_id,
             )
         )
+        suggestion_task = asyncio.create_task(
+            run_suggestion_consumer(sio=sio, node_id=settings.node_id)
+        )
+        kb_task = asyncio.create_task(
+            run_kb_consumer(sio=sio, node_id=settings.node_id)
+        )
 
         yield
 
-        # Clean shutdown — cancel consumer, wait for it to exit.
-        consumer_task.cancel()
-        try:
-            await consumer_task
-        except asyncio.CancelledError:
-            pass  # expected — suppress, don't leak
+        # Clean shutdown — cancel consumers, wait for them to exit.
+        for task in (consumer_task, suggestion_task, kb_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass  # expected — suppress, don't leak
 
         await close_event_bus(event_bus)
 
     http_app = FastAPI(title="PyCore WS Server", lifespan=lifespan)
+
+    @http_app.get("/health", include_in_schema=False)
+    async def health() -> dict:
+        return {"status": "ok"}
+
     asgi_app = socketio.ASGIApp(sio, other_asgi_app=http_app)
     return sio, asgi_app
 

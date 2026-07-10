@@ -34,13 +34,27 @@ class PycoreEvent(BaseModel):
 
 # Core platform topics (Phase 0)
 TOPIC_INBOX_MESSAGE_RECEIVED = "social.inbox.message_received"
+TOPIC_INBOX_NEW_MESSAGE = "social.inbox.new_message"  # emitted after DB write, full payload
+TOPIC_POST_SCHEDULED = "social.post.scheduled"
 TOPIC_POST_PUBLISHED = "social.post.published"
+TOPIC_POST_FAILED = "social.post.failed"
 TOPIC_ANALYTICS_SYNCED = "social.analytics.synced"
 TOPIC_LEAD_CAPTURED = "social.lead.captured"
 TOPIC_AI_REPLY_GENERATED = "social.ai.reply_generated"
+TOPIC_AI_SUGGESTION_READY = "social.ai.suggestion_ready"
+
+# AI topics (Phase 2B+)
+TOPIC_AI_BUDGET_EXHAUSTED = "social.ai.budget_exhausted"
+
+# Lead lifecycle topics (Phase 3B+)
+TOPIC_LEAD_CREATED = "social.lead.created"
+TOPIC_LEAD_CRM_SYNCED = "social.lead.crm_synced"
 
 # OAuth / account lifecycle topics (Phase 1+)
 TOPIC_TOKEN_REFRESHED = "social.account.token_refreshed"
 TOPIC_TOKEN_EXPIRED = "social.account.token_expired"
 TOPIC_ACCOUNT_CONNECTED = "social.account.connected"
 TOPIC_ACCOUNT_DISCONNECTED = "social.account.disconnected"
+
+# Knowledge base topics
+TOPIC_KB_DOC_STATUS = "social.kb.doc_status"

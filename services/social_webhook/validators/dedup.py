@@ -77,7 +77,7 @@ async def write_to_webhook_buffer(
             await session.execute(
                 text("""
                     INSERT INTO webhook_buffer (org_id, platform, raw_payload)
-                    VALUES (:org_id::uuid, :platform, :raw_payload::jsonb)
+                    VALUES (CAST(:org_id AS uuid), :platform, CAST(:raw_payload AS jsonb))
                 """),
                 {
                     "org_id": org_id,

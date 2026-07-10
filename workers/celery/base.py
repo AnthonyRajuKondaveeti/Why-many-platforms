@@ -59,10 +59,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
+import os
+import secrets
 from typing import Any
 
+import redis.asyncio as _aioredis
 from celery import Task
+
+from workers.celery.async_setup import run_async
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +83,20 @@ _NO_RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (ValueError, TypeError)
 # EventBus topic for dead-letter events.
 _DLQ_TOPIC: str = "task.dlq"
 
+# Module-level singleton Redis client for DLQ publishing.
+# Created once per worker process (small pool — DLQ events are rare).
+# Using a singleton prevents the N-connection burst that occurred when
+# _async_publish_dlq created a new connection per call.
+_dlq_redis: _aioredis.Redis | None = None
+
+
+def _get_dlq_redis() -> _aioredis.Redis:
+    global _dlq_redis
+    if _dlq_redis is None:
+        url = os.environ.get("EVENT_BUS_URL", "redis://localhost:6379/0")
+        _dlq_redis = _aioredis.from_url(url, decode_responses=False, max_connections=2)
+    return _dlq_redis
+
 
 def _jittered_countdown(attempt: int) -> float:
     """Return a countdown in seconds with ±20% random jitter.
@@ -91,7 +109,7 @@ def _jittered_countdown(attempt: int) -> float:
     """
     index = min(attempt, len(_RETRY_COUNTDOWNS) - 1)
     base = _RETRY_COUNTDOWNS[index]
-    jitter = base * _JITTER_FRACTION * (2 * random.random() - 1)  # ∈ [-20%, +20%]
+    jitter = base * _JITTER_FRACTION * (2 * secrets.SystemRandom().random() - 1)  # ∈ [-20%, +20%]
     return max(0.1, base + jitter)
 
 
@@ -170,7 +188,7 @@ class CeleryBaseTask(Task):
         This fires AFTER all retries are exhausted (or immediately for
         non-retryable exceptions like ValueError/TypeError).
 
-        DLQ publish is attempted synchronously via asyncio.run(). If it
+        DLQ publish is attempted synchronously via run_async(). If it
         fails (e.g. Redis is down) we fall back to a structured ERROR log
         so the event is at minimum captured in the log aggregator.
         """
@@ -254,12 +272,18 @@ class CeleryBaseTask(Task):
     def _publish_dlq(self, *, org_id: str, payload: dict[str, Any]) -> None:
         """Publish a DLQ event to the EventBus.
 
-        Uses asyncio.run() because Celery task hooks are synchronous.
+        Uses run_async() — reuses the persistent worker loop when available,
+        falls back to asyncio.run() in beat/test contexts.
         Falls back to ERROR log if the publish fails so the event is
         never silently dropped.
         """
         try:
-            asyncio.run(self._async_publish_dlq(org_id=org_id, payload=payload))
+            run_async(
+                asyncio.wait_for(
+                    self._async_publish_dlq(org_id=org_id, payload=payload),
+                    timeout=10.0,  # never block the worker thread more than 10 s on Redis outage
+                )
+            )
         except Exception as pub_exc:
             # EventBus is degraded — log as structured ERROR so log
             # aggregation (Loki/Datadog) can alert on dlq_publish_failed.
@@ -275,11 +299,15 @@ class CeleryBaseTask(Task):
     async def _async_publish_dlq(
         self, *, org_id: str, payload: dict[str, Any]
     ) -> None:
-        """Async DLQ publish — called via asyncio.run() from _publish_dlq."""
-        from shared.eventbus.factory import get_event_bus
-        from shared.eventbus.schemas import PycoreEvent
+        """Async DLQ publish — called via run_async() from _publish_dlq.
 
-        bus = get_event_bus()
+        Uses the module-level _dlq_redis singleton so a burst of task failures
+        does not open hundreds of short-lived Redis connections.
+        """
+        from shared.eventbus.factory import get_event_bus  # noqa: PLC0415
+        from shared.eventbus.schemas import PycoreEvent  # noqa: PLC0415
+
+        bus = get_event_bus(redis_client=_get_dlq_redis())
         event = PycoreEvent(
             event_type=_DLQ_TOPIC,
             org_id=org_id,

@@ -35,7 +35,6 @@ SCAN_DIRS = ["services", "workers", "shared"]
 EXCLUDE_DIRS = [
     Path("shared") / "eventbus",
     Path("shared") / "core" / "eventbus",
-    Path("services") / "social-api",   # hyphenated legacy dir, not a Python package
 ]
 
 # Allow-list for infrastructure files that have a documented, intentional need to

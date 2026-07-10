@@ -1,4 +1,3 @@
-version: "3.9"
 
 # All secrets come from .env (copy .env.example → .env and fill values).
 # No credentials are hardcoded here.
@@ -10,7 +9,49 @@ version: "3.9"
 #   docker compose -f docker-compose.yml -f infra/docker-compose.observability.yml up
 #                                     # with full observability stack
 
+# ── Shared Celery worker configuration ────────────────────────────────────────
+# Defined at the top level so YAML anchors work across all service definitions.
+# Each worker service merges this block with <<: *celery-common then adds its
+# own --queues and --concurrency flags.
+#
+# DATABASE_URL points to pgbouncer (transaction mode).  Celery workers use
+# NullPool, so PgBouncer receives one short-lived client connection per task
+# concurrency slot and multiplexes them onto 20 real Postgres connections.
+#
+# DATABASE_URL connects as pycore_app — a non-superuser, non-BYPASSRLS role
+# (migrations/versions/022_app_role_nobypassrls.py). Postgres superusers
+# (the previous ${POSTGRES_USER}) unconditionally bypass row-level security
+# regardless of policy, which made every RLS policy in the system decorative
+# (see docs/audit/2026-Q3-audit.md, Flow 5). celery-token-refresh overrides
+# this below to connect as pycore_token instead, since it needs the narrow
+# cross-tenant BYPASSRLS grant migration 020 gives that role specifically.
+
+x-celery-common-env: &celery-common-env
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  DATABASE_URL: postgresql+asyncpg://pycore_app:${PYCORE_APP_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
+  REDIS_URL: redis://redis:6379/0
+  EVENT_BUS_URL: redis://redis:6379/0
+  PYTHONPATH: /app
+
+x-celery-common: &celery-common
+  build:
+    context: .
+    dockerfile: workers/Dockerfile
+  env_file: .env
+  environment:
+    <<: *celery-common-env
+  depends_on:
+    pgbouncer:
+      condition: service_started
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
+
+  # ── Infrastructure ───────────────────────────────────────────────────────────
+
   postgres:
     image: pgvector/pgvector:pg16
     environment:
@@ -18,96 +59,300 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5432:5432"
+      - "5434:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 5s
-      retries: 5
+      retries: 10
+      start_period: 90s
+
+  # ── PgBouncer — transaction-mode connection pooler ──────────────────────────
+  # All application services and Celery workers connect to pgbouncer:5432.
+  # PgBouncer maintains 20 real Postgres connections shared across all replicas,
+  # so Postgres max_connections can be set to ~30.
+  #
+  # Connection math
+  # ───────────────
+  # Before PgBouncer (direct):
+  #   social-api     pool_size=20  max_overflow=10  → 30 max Postgres connections
+  #   social-webhook pool_size=1   max_overflow=0   →  1
+  #   ws-server      pool_size=20  max_overflow=10  → 30
+  #   Celery NullPool (20 concurrent slots)         → 20 spot connections
+  #   Total peak ≈ 81 — leaves only 19 for admin/DBA before hitting 100 limit.
+  #   With a second social-api replica: 111 → exceeds 100.
+  #
+  # After PgBouncer (transaction mode):
+  #   Services   → PgBouncer: pool_size=5, max_overflow=5 → 10 max per service
+  #   Celery     → PgBouncer: NullPool spot connections (~20 at peak)
+  #   PgBouncer  → Postgres:  default_pool_size=20 + reserve_pool_size=5 = 25 real
+  #   Postgres sees: ≤25 connections total regardless of replica count.
+  #
+  # SET LOCAL compatibility:  set_rls_context() uses SET LOCAL app.current_org_id
+  # inside an explicit transaction.  Transaction mode assigns one server connection
+  # per BEGIN→COMMIT block, so SET LOCAL is safely transaction-scoped.
+  #
+  # asyncpg prepared statements: disabled client-side in session.py
+  # (prepared_statement_cache_size=0) and server-side here (MAX_PREPARED_STATEMENTS=0)
+  # to prevent "prepared statement X does not exist" errors in transaction mode.
+  #
+  # See infra/pgbouncer/pgbouncer.ini for the equivalent .ini config for K8s/bare-metal.
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 200
+      DEFAULT_POOL_SIZE: 20
+      RESERVE_POOL_SIZE: 5
+      SERVER_RESET_QUERY: DISCARD ALL
+      SERVER_RESET_QUERY_ALWAYS: "0"
+      MAX_PREPARED_STATEMENTS: "0"
+      LOG_CONNECTIONS: "0"
+      LOG_DISCONNECTIONS: "0"
+      AUTH_TYPE: scram-sha-256
+    ports:
+      - "5433:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 5
 
+  # ── Application services ─────────────────────────────────────────────────────
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:8080"
+    volumes:
+      - ${NGINX_CONF_PATH:-./infra/nginx/nginx.conf}:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - social-api
+      - social-webhook
+      - ws-server
+    restart: unless-stopped
+
   social-api:
     build:
       context: .
-      dockerfile: services/social-api/Dockerfile
+      dockerfile: services/social_api/Dockerfile
     ports:
-      - "8000:8000"
+      - "8010:8000"
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # Non-superuser, non-BYPASSRLS role (migration 022) — RLS policies are
+      # actually enforced for this connection, unlike the previous superuser.
+      DATABASE_URL: postgresql+asyncpg://pycore_app:${PYCORE_APP_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: disabled
     depends_on:
-      postgres:
-        condition: service_healthy
+      pgbouncer:
+        condition: service_started
       redis:
         condition: service_healthy
 
   social-webhook:
     build:
       context: .
-      dockerfile: services/social-webhook/Dockerfile
+      dockerfile: services/social_webhook/Dockerfile
     ports:
-      - "8001:8001"
+      - "8011:8001"
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      # pycore_webhook — narrowly-scoped BYPASSRLS role (migration 018,
+      # completed by 022). This service's entire workload is the cross-tenant
+      # _resolve_org_id() lookup and the webhook_buffer fallback write, both
+      # of which run before any org context exists — it deliberately does NOT
+      # use the general pycore_app role.
+      DATABASE_URL: postgresql+asyncpg://pycore_webhook:${PYCORE_WEBHOOK_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
     depends_on:
       redis:
         condition: service_healthy
+      pgbouncer:
+        condition: service_started
 
   ws-server:
     build:
       context: .
-      dockerfile: services/ws-server/Dockerfile
+      dockerfile: services/ws_server/Dockerfile
     ports:
-      - "8002:8002"
+      - "8012:8002"
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      EVENT_BUS_URL: redis://redis:6379/1
+      EVENT_BUS_URL: redis://redis:6379/0
+      # Non-superuser, non-BYPASSRLS role (migration 022).
+      DATABASE_URL: postgresql+asyncpg://pycore_app:${PYCORE_APP_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
+      CORS_ALLOWED_ORIGINS: "*"
     depends_on:
       redis:
         condition: service_healthy
+      pgbouncer:
+        condition: service_started
 
-  # ── Celery workers (per-queue) ─────────────────────────────────────────────
-  # In production use separate Deployments (see k8s/celery-workers/).
-  # Here all queues share one container for dev convenience.
-  # Override 'command' to start a single-queue worker (see workers/README.md).
-  celery-worker:
+  # ── Inbox EventBus consumer ──────────────────────────────────────────────────
+  # Bridges social.inbox.message_received Redis Stream → Celery inbox_queue.
+  # Runs as a standalone asyncio process — not a Celery worker.
+
+  inbox-consumer:
     build:
       context: .
       dockerfile: workers/Dockerfile
-    command: >
-      celery -A workers.celery.app worker
-        --loglevel=info
-        --queues=publishing_queue,ai_queue,inbox_queue,analytics_queue,token_refresh_queue
-        --concurrency=4
-        --prefetch-multiplier=1
+    command: python -m workers.consumers.inbox_consumer
     env_file: .env
     environment:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      EVENT_BUS_URL: redis://redis:6379/0
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
-  # ── Celery beat (scheduler) ────────────────────────────────────────────────
-  # Only ONE beat process must run — never scale this service horizontally.
+  # ── Celery workers — dedicated pool per queue group ──────────────────────────
+  #
+  # Isolation principle: each container owns exactly one queue group.
+  # A slow task in one pool cannot starve tasks in another pool.
+  #
+  # Queue / concurrency mapping (mirrors workers/celery/app.py):
+  #
+  #   celery-inbox             inbox_queue              c=8   prefetch=4
+  #   celery-ai                ai_queue                 c=2   prefetch=1
+  #   celery-publishing        publishing_queue          c=4   prefetch=1
+  #   celery-token-refresh     token_refresh_queue       c=2   prefetch=1
+  #   celery-background        analytics_queue           c=2   prefetch=1
+  #                            leads_queue
+  #   celery-webhook-recovery  webhook_recovery_queue    c=2   prefetch=1
+  #
+  # token_refresh_queue has its own dedicated worker (celery-token-refresh)
+  # so a long analytics pull cannot starve the 30-minute token refresh sweep.
+  # webhook_recovery_queue has its own dedicated worker (celery-webhook-recovery)
+  # for the same reason token_refresh_queue does — plus it needs a different
+  # DB role (pycore_recovery) than every other worker in this fleet.
+  #
+  # In production, replace each service with a separate K8s Deployment
+  # using the same command flags (see k8s/celery-workers/).
+
+  # Latency-critical: every Instagram/Facebook/etc. message goes through here.
+  # prefetch=4 lets Celery keep all 8 slots saturated without long look-ahead.
+  #
+  # process_webhook_buffer used to be scheduled onto this queue too, sharing
+  # this container's pycore_app role — which has zero grants on webhook_buffer
+  # at all, so that task's cross-tenant discovery query failed outright (see
+  # docs/audit/2026-Q3-audit.md, Flow 6 + issue #1). Fixed: that task now has
+  # its own dedicated queue and worker (celery-webhook-recovery, below),
+  # connecting as pycore_recovery instead.
+  celery-inbox:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=inbox_queue
+        --concurrency=8
+        --prefetch-multiplier=4
+
+  # GPU/API-bound: each slot may block for up to 15 s on OpenAI.
+  # concurrency=2 respects rate-limit headroom and avoids connection bursts.
+  celery-ai:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=ai_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # OAuth-signed platform posts — moderate concurrency, prefetch=1 for fairness.
+  celery-publishing:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=publishing_queue
+        --concurrency=4
+        --prefetch-multiplier=1
+
+  # Dedicated token refresh worker — isolated from analytics_queue so a
+  # long analytics pull (up to 4 h) cannot starve the 30-min token sweep.
+  # concurrency=2: one slot for the sweep itself, one for rare burst overlap.
+  celery-token-refresh:
+    <<: *celery-common
+    environment:
+      <<: *celery-common-env
+      # pycore_token — narrowly-scoped BYPASSRLS role (migration 020,
+      # completed by 022). Needed for _async_refresh()'s cross-tenant
+      # discovery query in workers/tasks/token.py before any org context
+      # exists; per-org reads/writes in that same file already call
+      # set_rls_context() correctly.
+      DATABASE_URL: postgresql+asyncpg://pycore_token:${PYCORE_TOKEN_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=token_refresh_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # Background / scheduled work: analytics pulls, CRM lead sync.
+  # token_refresh_queue is now handled by celery-token-refresh above.
+  celery-background:
+    <<: *celery-common
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=analytics_queue,leads_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # Dedicated webhook_buffer recovery worker — isolated from inbox_queue so
+  # process_webhook_buffer can connect as pycore_recovery instead of pycore_app.
+  # webhook_buffer has FORCE ROW LEVEL SECURITY and grants only to pycore_webhook
+  # (INSERT) and pycore_recovery (SELECT, UPDATE) — pycore_app has no grants on
+  # it at all. Sharing inbox_queue (and therefore pycore_app) with
+  # process_inbox_message meant this task's cross-tenant discovery query failed
+  # outright (docs/audit/2026-Q3-audit.md, Flow 6 + issue #1). concurrency=2:
+  # one slot for the sweep itself, one for rare overlap — mirrors
+  # celery-token-refresh's reasoning.
+  celery-webhook-recovery:
+    <<: *celery-common
+    environment:
+      <<: *celery-common-env
+      # pycore_recovery — narrowly-scoped BYPASSRLS role (migration 019,
+      # completed by 022). Needed for process_webhook_buffer's cross-tenant
+      # discovery query in workers/tasks/webhook_recovery.py, which runs with
+      # no app.current_org_id set (the whole point is to sweep every org's
+      # buffered rows in one pass).
+      DATABASE_URL: postgresql+asyncpg://pycore_recovery:${PYCORE_RECOVERY_DB_PASSWORD}@pgbouncer:5432/${POSTGRES_DB}
+    command: >
+      celery -A workers.celery.app worker
+        --loglevel=info
+        --queues=webhook_recovery_queue
+        --concurrency=2
+        --prefetch-multiplier=1
+
+  # ── Celery beat ──────────────────────────────────────────────────────────────
+  # Runs scheduled tasks (periodic). ONE instance only — never scale this.
+
   celery-beat:
     build:
       context: .
@@ -123,6 +368,8 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   postgres_data:
+  redis_data:
