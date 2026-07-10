@@ -17,6 +17,7 @@ This directory contains the canonical Celery application for all PyCore async ta
 | `inbox_queue`       | 8           | 4        | Incoming message processing     |
 | `analytics_queue`   | 2           | 1        | Metrics pull & aggregation      |
 | `token_refresh_queue` | 2         | 1        | OAuth token refresh sweeps      |
+| `webhook_recovery_queue` | 2      | 1        | Drain webhook_buffer fallback table (connects as `pycore_recovery`, not `pycore_app`) |
 
 `inbox_queue` uses prefetch=4 because messages are short-lived and I/O bound.  
 All other queues use prefetch=1 to prevent a slow task blocking fast ones.
@@ -65,6 +66,10 @@ celery -A workers.celery.app worker \
 # token_refresh_queue
 celery -A workers.celery.app worker \
   --queues token_refresh_queue -c 2 --prefetch-multiplier 1 --loglevel=info
+
+# webhook_recovery_queue (connects as pycore_recovery — see docker-compose.yml)
+celery -A workers.celery.app worker \
+  --queues webhook_recovery_queue -c 2 --prefetch-multiplier 1 --loglevel=info
 ```
 
 ## Starting beat (scheduled tasks)

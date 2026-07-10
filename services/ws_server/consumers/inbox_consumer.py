@@ -50,9 +50,7 @@ async def run_inbox_consumer(
             room=room,
             namespace=NAMESPACE,
         )
-        WS_MESSAGES_PUSHED_TOTAL.labels(
-            org_id=org_id, event_type="new_message"
-        ).inc()
+        WS_MESSAGES_PUSHED_TOTAL.labels(event_type="new_message").inc()
         logger.info(
             "ws.consumer.emit event_id=%s org_id=%s room=%s",
             event.event_id,

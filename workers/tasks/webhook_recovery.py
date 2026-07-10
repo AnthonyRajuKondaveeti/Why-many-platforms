@@ -1,6 +1,6 @@
 """webhook_recovery — processes buffered webhooks when Redis is restored.
 
-Beat schedule: every 60 seconds, routed to inbox_queue.
+Beat schedule: every 60 seconds, routed to webhook_recovery_queue.
 
 Algorithm
 ─────────
@@ -25,13 +25,21 @@ Security notes
 • FOR UPDATE SKIP LOCKED — prevents two concurrent recovery workers from
   processing the same row (Postgres advisory lock at the row level).
 • Dedup check uses the same Redis SETNX pattern as the hot path in dedup.py.
-• RLS context is set per-session so the worker only sees rows it should see.
-  In practice the worker runs without a specific org context and the policy
-  evaluates to NULL != org_id which blocks all reads — therefore we bypass
-  RLS by using a superuser / migration connection in production, OR by
-  temporarily disabling RLS for the recovery session.  For simplicity here
-  we issue SET LOCAL row_security = OFF (requires superuser or BYPASSRLS).
-  Adjust to match your infra role setup.
+• webhook_buffer has FORCE ROW LEVEL SECURITY.  The recovery worker sweeps
+  cross-tenant (no app.current_org_id), so the connecting role must have
+  BYPASSRLS — granted to pycore_recovery by migration 019.  This task runs on
+  its own dedicated queue (webhook_recovery_queue), served by its own worker
+  (celery-webhook-recovery in docker-compose.yml) that connects as
+  pycore_recovery specifically — NOT pycore_app, which has zero grants on
+  webhook_buffer at all (migration 022 deliberately excludes it from
+  pycore_app's table list). This task previously shared inbox_queue with
+  process_inbox_message, whose worker connects as pycore_app; that meant this
+  task's cross-tenant query failed outright under that role (see
+  docs/audit/2026-Q3-audit.md, Flow 6 + issue #1 — now resolved by the
+  dedicated queue/worker/role split). The startup assertion in
+  workers/celery/async_setup.py refuses to start in production if BYPASSRLS
+  is absent, so a misconfigured deployment fails loudly rather than silently
+  processing zero rows.
 
 Direct Redis import justification
 ──────────────────────────────────
@@ -108,7 +116,7 @@ _MAX_RETRY_COUNT = 10
     bind=True,
     base=CeleryBaseTask,
     name="workers.tasks.webhook_recovery.process_webhook_buffer",
-    queue="inbox_queue",
+    queue="webhook_recovery_queue",
     max_retries=0,        # not retried — beat fires again in 60 s
     acks_late=True,
 )
@@ -172,11 +180,6 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
     failed = 0
 
     async with get_async_session() as session:
-        # Bypass RLS so the recovery worker can see all orgs' buffered rows.
-        # In production, the recovery role should have BYPASSRLS or connect as
-        # a superuser.  SET LOCAL is transaction-scoped and reverts automatically.
-        await session.execute(text("SET LOCAL row_security = OFF"))
-
         rows_result = await session.execute(SELECT_SQL, {"max_retries": _MAX_RETRY_COUNT})
         rows = rows_result.fetchall()
 
@@ -217,16 +220,42 @@ async def _process_rows(*, redis_client: aioredis.Redis) -> dict:
                 )
                 continue
 
+            # ── Validate row carries normalized fields ────────────────────────
+            # Rows written before the payload-normalization fix contain the full
+            # Meta webhook body JSON rather than the pre-extracted message fields.
+            # Delivering such a row would reach process_inbox_message missing the
+            # required positional kwargs (thread_id, sender_platform_id, content)
+            # and raise TypeError, silently discarding the event.  Dead-letter
+            # pre-fix rows immediately instead of retrying them indefinitely.
+            _REQUIRED_KEYS = ("message_id", "sender_platform_id", "thread_id", "content")
+            _missing = [k for k in _REQUIRED_KEYS if not raw_payload.get(k)]
+            if _missing:
+                logger.warning(
+                    "webhook_recovery.legacy_buffer_row row_id=%s platform=%s missing=%s "
+                    "— predates payload normalization; skipping without delivery",
+                    row_id, platform, _missing,
+                )
+                await session.execute(UPDATE_PROCESSED_SQL, {"id": row_id})
+                skipped += 1
+                continue
+
             # ── b. Publish to EventBus ────────────────────────────────────────
+            # Payload mirrors what meta.py:_handle_message publishes on the live
+            # path so inbox_consumer can call process_inbox_message without error.
             event = PycoreEvent(
                 event_type=TOPIC_INBOX_MESSAGE_RECEIVED,
                 org_id=org_id,
                 payload={
+                    "org_id": org_id,
                     "platform": platform,
                     "message_id": message_id,
-                    "raw_payload": raw_payload,
+                    "sender_platform_id": str(raw_payload["sender_platform_id"]),
+                    "sender_name": raw_payload.get("sender_name"),
+                    "thread_id": str(raw_payload["thread_id"]),
+                    "content": str(raw_payload["content"]),
+                    "message_type": raw_payload.get("message_type", "dm"),
+                    "received_at": raw_payload.get("received_at") or received_at,
                     "source": "webhook_buffer_recovery",
-                    "received_at": received_at,
                 },
             )
 

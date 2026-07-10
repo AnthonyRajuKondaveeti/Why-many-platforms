@@ -16,6 +16,7 @@ import socketio
 from fastapi import FastAPI
 
 from services.ws_server.consumers.inbox_consumer import run_inbox_consumer
+from services.ws_server.consumers.kb_consumer import run_kb_consumer
 from services.ws_server.consumers.suggestion_consumer import run_suggestion_consumer
 from services.ws_server.handlers.auth import register_auth_handlers
 from services.ws_server.handlers.inbox import register_inbox_handlers
@@ -77,11 +78,14 @@ def create_app() -> tuple[socketio.AsyncServer, socketio.ASGIApp]:
         suggestion_task = asyncio.create_task(
             run_suggestion_consumer(sio=sio, node_id=settings.node_id)
         )
+        kb_task = asyncio.create_task(
+            run_kb_consumer(sio=sio, node_id=settings.node_id)
+        )
 
         yield
 
         # Clean shutdown — cancel consumers, wait for them to exit.
-        for task in (consumer_task, suggestion_task):
+        for task in (consumer_task, suggestion_task, kb_task):
             task.cancel()
             try:
                 await task

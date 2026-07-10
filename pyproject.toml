@@ -20,53 +20,75 @@ name = "pycore-social-hub"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-  "redis[hiredis]>=5.2",
-  "pydantic>=2.9",
-  "pydantic-settings>=2.5",
-  "fastapi>=0.115",
-  "PyJWT>=2.9",
-  "cryptography>=43.0",
-  "sqlalchemy[asyncio]>=2.0",
-  "alembic>=1.13",
-  "asyncpg>=0.29",
-  "celery[redis]>=5.4",
-  "kombu>=5.3",
-  "httpx>=0.27",
-  # Observability — Phase 6
-  "opentelemetry-api>=1.25",
-  "opentelemetry-sdk>=1.25",
-  "opentelemetry-exporter-otlp-proto-grpc>=1.25",
-  "opentelemetry-instrumentation-fastapi>=0.46b0",
-  "opentelemetry-instrumentation-sqlalchemy>=0.46b0",
-  "opentelemetry-instrumentation-redis>=0.46b0",
-  "opentelemetry-instrumentation-httpx>=0.46b0",
-  "opentelemetry-instrumentation-celery>=0.46b0",
-  "structlog>=24.1",
-  "prometheus-client>=0.20",
+  # Web framework + ASGI server
+  "fastapi>=0.115,<1.0",
+  "uvicorn[standard]>=0.30,<1.0",
+  "python-multipart>=0.0.12,<1.0",
+
+  # Data / validation
+  "pydantic>=2.9,<3.0",
+  "pydantic-settings>=2.5,<3.0",
+
+  # Database
+  "sqlalchemy[asyncio]>=2.0,<3.0",
+  "asyncpg>=0.29,<1.0",
+  "alembic>=1.13,<2.0",
+
+  # Task queue
+  "celery[redis]>=5.4,<6.0",
+  "kombu>=5.3,<6.0",
+
+  # Cache / message broker
+  "redis[hiredis]>=5.2,<7.0",
+
+  # HTTP client
+  "httpx>=0.27,<0.29",
+
+  # Auth / crypto
+  "PyJWT>=2.9,<3.0",
+  "cryptography>=43.0,<50.0",
+
+  # AI
+  "openai>=1.40,<2.0",
+
+  # WebSocket (ws-server)
+  "python-socketio>=5.11,<6.0",
+
+  # Observability
+  "opentelemetry-api>=1.25,<2.0",
+  "opentelemetry-sdk>=1.25,<2.0",
+  "opentelemetry-exporter-otlp-proto-grpc>=1.25,<2.0",
+  "opentelemetry-instrumentation-fastapi>=0.46b0,<1.0",
+  "opentelemetry-instrumentation-sqlalchemy>=0.46b0,<1.0",
+  "opentelemetry-instrumentation-redis>=0.46b0,<1.0",
+  "opentelemetry-instrumentation-httpx>=0.46b0,<1.0",
+  "opentelemetry-instrumentation-celery>=0.46b0,<1.0",
+  "structlog>=24.1,<27.0",
+  "prometheus-client>=0.20,<1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8.3",
-  "pytest-asyncio>=0.24",
-  "pytest-cov>=5.0",
-  "httpx>=0.27",
-  "ruff>=0.6",
-  "mypy>=1.11",
-  "pydantic>=2.9",
-  "pydantic-settings>=2.5",
-  "pre-commit>=3.8",
-  "fakeredis>=2.23",
-  "cryptography>=43.0",
+  "pytest>=8.3,<9.0",
+  "pytest-asyncio>=0.24,<1.0",
+  "pytest-cov>=5.0,<7.0",
+  "ruff>=0.6,<1.0",
+  "mypy>=1.11,<2.0",
+  "pre-commit>=3.8,<5.0",
+  "fakeredis>=2.23,<3.0",
 ]
-# Install when running with cloud secret backends
-aws = ["aiobotocore>=2.13"]
-vault = ["hvac>=2.3"]
+aws = [
+  "aiobotocore>=2.13,<3.0",
+  "boto3>=1.35,<2.0",
+]
+vault = [
+  "hvac>=2.3,<3.0",
+]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = ["services/social-api", "tests/social-api", "services/social-webhook", "services/ws-server"]
+exclude = []
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "T"]   # T201 = no print()
@@ -87,4 +109,18 @@ ignore_errors = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# pytest-asyncio >=0.23 deprecates/ignores a hand-rolled `event_loop` fixture
+# (tests/conftest.py had one, written for <0.23) in favor of this setting.
+# Without it the default fixture loop scope is "function", which is
+# incompatible with db_engine's session scope (tests/conftest.py) — each test
+# function got its own event loop while the session-scoped asyncpg engine
+# stayed bound to whichever loop created it, causing cross-loop
+# "another operation is in progress" / "Event loop is closed" errors as soon
+# as more than one test used it.
+asyncio_default_fixture_loop_scope = "session"
+# Test *function bodies* run in their own loop by default too, separate from
+# fixtures — must match, or a test body awaiting on a session-scoped
+# fixture's connection (e.g. db_engine.connect() called directly in a test)
+# raises "Future ... attached to a different loop".
+asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]

@@ -69,16 +69,22 @@ INSERT INTO conversations
    last_message_at, last_message_body, last_message_direction, unread_count)
 VALUES
   (gen_random_uuid(), CAST(:org_id AS UUID), CAST(:platform AS platform_type),
-   :sender_platform_id, :sender_name,
-   now(), :body, 'inbound', 1)
+   :sender_platform_id, COALESCE(:sender_name, :fallback_name),
+   now(), :body, 'inbound', 0)
 ON CONFLICT (org_id, platform, contact_platform_id) DO UPDATE SET
-  contact_name           = COALESCE(EXCLUDED.contact_name, conversations.contact_name),
+  contact_name           = COALESCE(:sender_name, conversations.contact_name),
   last_message_at        = EXCLUDED.last_message_at,
   last_message_body      = EXCLUDED.last_message_body,
   last_message_direction = 'inbound',
-  unread_count           = conversations.unread_count + 1,
   updated_at             = now()
 RETURNING id
+""")
+
+INCREMENT_UNREAD_SQL = text("""
+UPDATE conversations
+SET unread_count = unread_count + 1,
+    updated_at   = now()
+WHERE id = CAST(:conv_id AS UUID)
 """)
 
 INSERT_SQL = text("""
@@ -108,6 +114,17 @@ RETURNING id, created_at
 
 def _jitter(seconds: int) -> float:
     return seconds * random.uniform(0.8, 1.2)
+
+
+_PLATFORM_DISPLAY_NAMES = {
+    "facebook": "Facebook User",
+    "instagram": "Instagram User",
+    "whatsapp": "WhatsApp User",
+}
+
+
+def _display_name_fallback(platform: str) -> str:
+    return _PLATFORM_DISPLAY_NAMES.get(platform, "Unknown User")
 
 
 # ── Primary inbox task ────────────────────────────────────────────────────────
@@ -208,7 +225,8 @@ async def _async_process(
                 "org_id": org_id,
                 "platform": platform,
                 "sender_platform_id": sender_platform_id,
-                "sender_name": sender_name or sender_platform_id,
+                "sender_name": sender_name or None,
+                "fallback_name": _display_name_fallback(platform),
                 "body": content[:500],
             },
         )).fetchone()
@@ -232,6 +250,8 @@ async def _async_process(
         if row is not None:
             db_id = str(row[0])
             created_at_iso = row[1].isoformat()
+            # Increment only when the message was actually inserted — not on duplicate delivery.
+            await session.execute(INCREMENT_UNREAD_SQL, {"conv_id": conversation_id})
 
     if db_id is None:
         logger.info(
@@ -242,9 +262,8 @@ async def _async_process(
         return
 
     # ── Sender name enrichment (off hot path) ─────────────────────────────────
-    # Instagram DMs carry only the sender IGSID — dispatch a background task
-    # to resolve the display name via Graph API without blocking message delivery.
-    if not sender_name and platform == "instagram":
+    # Instagram and Facebook DMs carry only the sender platform ID — resolve via Graph API.
+    if not sender_name and platform in ("instagram", "facebook"):
         try:
             enrich_sender_name.apply_async(
                 kwargs={
@@ -332,7 +351,7 @@ def enrich_sender_name(
     Dispatched off the hot path by process_inbox_message so message delivery
     is never delayed by the external Graph API call (~300 ms p50).
     """
-    if platform != "instagram":
+    if platform not in ("instagram", "facebook"):
         return {"status": "skipped", "platform": platform}
 
     database_url = os.environ.get("DATABASE_URL", "")
@@ -344,6 +363,7 @@ def enrich_sender_name(
             org_id=org_id,
             db_message_id=db_message_id,
             sender_platform_id=sender_platform_id,
+            platform=platform,
         )
     )
 
@@ -353,17 +373,30 @@ async def _async_enrich_sender_name(
     org_id: str,
     db_message_id: str,
     sender_platform_id: str,
+    platform: str = "instagram",
 ) -> dict[str, Any]:
-    name = await _fetch_instagram_sender_name(
-        org_id=org_id,
-        sender_platform_id=sender_platform_id,
-        db_id=db_message_id,
-    )
+    if platform == "facebook":
+        name = await _fetch_facebook_sender_name(
+            org_id=org_id,
+            sender_platform_id=sender_platform_id,
+            db_id=db_message_id,
+        )
+    else:
+        name = await _fetch_instagram_sender_name(
+            org_id=org_id,
+            sender_platform_id=sender_platform_id,
+            db_id=db_message_id,
+        )
     if not name:
         return {"status": "not_found"}
 
-    # Update conversation.contact_name if it was set to the raw platform ID
-    # (meaning no name was available when the conversation was first created).
+    # Update conversation.contact_name if it's still a placeholder — either the
+    # raw platform ID or the generic per-platform fallback label that
+    # process_inbox_message stores when no name is available at ingest time
+    # (see _display_name_fallback / UPSERT_CONVERSATION_SQL above). Comparing
+    # only against the raw ID missed the common case: Instagram/Facebook DMs
+    # carry no name at webhook time, so the conversation is created with
+    # "Instagram User"/"Facebook User", not the raw sender_platform_id.
     try:
         async with get_async_session() as session:
             await set_rls_context(session, org_id)
@@ -374,9 +407,14 @@ async def _async_enrich_sender_name(
                            updated_at   = now()
                      WHERE org_id                = CAST(:org_id AS UUID)
                        AND contact_platform_id   = :sender_id
-                       AND contact_name          = :sender_id
+                       AND contact_name IN (:sender_id, :fallback_name)
                 """),
-                {"name": name, "org_id": org_id, "sender_id": sender_platform_id},
+                {
+                    "name": name,
+                    "org_id": org_id,
+                    "sender_id": sender_platform_id,
+                    "fallback_name": _display_name_fallback(platform),
+                },
             )
     except Exception as exc:
         logger.warning(
@@ -419,7 +457,7 @@ async def _fetch_instagram_sender_name(
         secret_provider = get_secret_provider()
         access_token = await decrypt_token(bytes(row[0]), secret_provider)
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as http:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as http:
             resp = await http.get(
                 f"https://graph.instagram.com/v20.0/{sender_platform_id}",
                 params={"fields": "name,username", "access_token": access_token},
@@ -451,6 +489,105 @@ async def _fetch_instagram_sender_name(
     except Exception as exc:
         logger.warning(
             "inbox.sender_name_fetch_failed sender_id=%s error=%s",
+            sender_platform_id, type(exc).__name__,
+        )
+        return None
+
+
+async def _fetch_facebook_sender_name(
+    *,
+    org_id: str,
+    sender_platform_id: str,
+    db_id: str,
+) -> str | None:
+    """Fetch the Facebook sender display name from Graph API and persist it."""
+    import httpx  # noqa: PLC0415
+    from shared.config.secrets import get_secret_provider  # noqa: PLC0415
+    from shared.security.token_encryption import decrypt_token  # noqa: PLC0415
+
+    try:
+        async with get_async_session() as s:
+            await set_rls_context(s, org_id)
+            row = (await s.execute(
+                text(
+                    "SELECT access_token_enc FROM connected_accounts "
+                    "WHERE org_id = CAST(:org_id AS UUID) AND platform = 'facebook' "
+                    "AND is_active = true LIMIT 1"
+                ),
+                {"org_id": org_id},
+            )).fetchone()
+
+        if not row:
+            return None
+
+        secret_provider = get_secret_provider()
+        access_token = await decrypt_token(bytes(row[0]), secret_provider)
+
+        # First try direct PSID lookup
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as http:
+            resp = await http.get(
+                f"https://graph.facebook.com/v20.0/{sender_platform_id}",
+                params={"fields": "name", "access_token": access_token},
+            )
+
+        name: str | None = None
+        if resp.status_code == 200:
+            name = resp.json().get("name")
+
+        # Fallback: look up via Conversations API (works when direct PSID lookup is restricted)
+        if not name:
+            async with get_async_session() as s:
+                await set_rls_context(s, org_id)
+                page_row = (await s.execute(
+                    text(
+                        "SELECT platform_user_id FROM connected_accounts "
+                        "WHERE org_id = CAST(:org_id AS UUID) AND platform = 'facebook' "
+                        "AND is_active = true LIMIT 1"
+                    ),
+                    {"org_id": org_id},
+                )).fetchone()
+            if page_row:
+                page_id = page_row[0]
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as http:
+                    conv_resp = await http.get(
+                        f"https://graph.facebook.com/v20.0/{page_id}/conversations",
+                        params={
+                            "user_id": sender_platform_id,
+                            "fields": "participants{name,id}",
+                            "access_token": access_token,
+                        },
+                    )
+                if conv_resp.status_code == 200:
+                    convs = conv_resp.json().get("data", [])
+                    for conv in convs:
+                        for p in conv.get("participants", {}).get("data", []):
+                            if p.get("id") != page_id:
+                                name = p.get("name")
+                                break
+                        if name:
+                            break
+                else:
+                    logger.warning(
+                        "inbox.fb_sender_name_fetch: conversations API returned %d sender_id=%s body=%s",
+                        conv_resp.status_code, sender_platform_id, conv_resp.text[:300],
+                    )
+
+        if name:
+            async with get_async_session() as s:
+                await set_rls_context(s, org_id)
+                await s.execute(
+                    text("UPDATE inbox_messages SET sender_name = :name WHERE id = CAST(:id AS UUID)"),
+                    {"name": name, "id": db_id},
+                )
+            logger.info(
+                "inbox.fb_sender_name_resolved sender_id=%s name=%s", sender_platform_id, name
+            )
+
+        return name
+
+    except Exception as exc:
+        logger.warning(
+            "inbox.fb_sender_name_fetch_failed sender_id=%s error=%s",
             sender_platform_id, type(exc).__name__,
         )
         return None

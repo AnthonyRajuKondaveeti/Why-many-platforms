@@ -34,6 +34,17 @@ _CB_RESET_SECONDS = 120
 _cb_failures = 0
 _cb_open_until: float = 0.0
 
+# Module-level singleton — reuses the HTTP connection pool across calls.
+_client: "openai.AsyncOpenAI | None" = None  # type: ignore[name-defined]
+
+
+def _get_client() -> "openai.AsyncOpenAI":  # type: ignore[name-defined]
+    global _client
+    import openai  # noqa: PLC0415
+    if _client is None:
+        _client = openai.AsyncOpenAI(timeout=15.0)
+    return _client
+
 _SYSTEM_TEMPLATE = (
     "You are a helpful social media agent for {org_name}. "
     "Write exactly 2 different short reply options for the incoming message. "
@@ -85,10 +96,7 @@ async def generate_replies(
     messages.append({"role": "user", "content": message})
 
     try:
-        import openai  # noqa: PLC0415
-
-        client = openai.AsyncOpenAI(timeout=15.0)  # explicit timeout — never hang a worker
-        response = await client.chat.completions.create(
+        response = await _get_client().chat.completions.create(
             model=_MODEL,
             messages=messages,  # type: ignore[arg-type]
             max_tokens=_MAX_TOKENS,

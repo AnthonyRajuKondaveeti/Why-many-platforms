@@ -241,6 +241,13 @@ async def reply_to_message(
         content=body.content,
     )
 
+    # Commit now, before dispatching to Celery. get_authed_session only commits
+    # on dependency teardown (after this handler returns) — dispatching first
+    # let the Celery worker query for post.id before the INSERT was actually
+    # committed, racing it to a false "post not found" (confirmed in prod: the
+    # worker looked up the row 9ms after the task was received and missed it).
+    await session.commit()
+
     # Dispatch immediately to publishing_queue — bypasses beat polling delay.
     # Wrapped in asyncio.to_thread because send_task is a blocking Redis LPUSH.
     try:

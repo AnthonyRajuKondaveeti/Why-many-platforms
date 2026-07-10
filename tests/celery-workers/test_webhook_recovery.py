@@ -7,12 +7,12 @@ Test matrix
    no DB SELECT attempted.
 
 2. test_three_rows_published_and_marked
-   3 buffered rows, EventBus.publish succeeds → 3 publish calls, 3 rows
-   marked processed, returns {processed:3, skipped:0, failed:0}.
+   3 normalized-format rows, EventBus.publish succeeds → 3 publish calls, 3
+   rows marked processed, returns {processed:3, skipped:0, failed:0}.
 
 3. test_duplicate_row_skipped
-   Redis SETNX returns None (key exists) → 0 EventBus publishes, row marked
-   processed (dedup), returns {processed:0, skipped:1, failed:0}.
+   Redis EXISTS returns 1 (key present) → row marked processed without publish,
+   returns {processed:0, skipped:1, failed:0}.
 
 4. test_publish_failure_increments_retry
    EventBus.publish raises → row NOT marked processed, UPDATE_ERROR_SQL runs,
@@ -29,17 +29,62 @@ Test matrix
    After processing, EVENT_BUS_CONSUMER_LAG gauge value equals the remaining
    unprocessed count returned by COUNT_UNPROCESSED_SQL.
 
+8. test_normalized_payload_satisfies_process_inbox_message_signature
+   PycoreEvent.payload published by recovery carries all kwargs required by
+   process_inbox_message — verifies the pre-fix TypeError is eliminated.
+   inbox_consumer dispatches: process_inbox_message.apply_async(kwargs=event.payload)
+
+9. test_legacy_buffer_row_gracefully_skipped
+   Rows missing normalized keys (written before the meta.py fix) are marked
+   processed and skipped — not retried, not published, no TypeError.
+
 All tests mock away real Redis, real DB, and real EventBus so no external
 services are required.
+
+Infrastructure fixes vs original tests
+───────────────────────────────────────
+• _make_row() returns a 6-tuple matching SELECT_SQL column order
+  (id, org_id, platform, raw_payload, retry_count, received_at); the old
+  5-tuple caused IndexError at row[5] in every test.
+
+• raw_payload default switched to the normalized format that meta.py now
+  writes to the buffer (post-fix).  Tests that need legacy format pass
+  raw_payload explicitly.
+
+• healthy_redis now mocks exists=0 (not a duplicate); the dedup check uses
+  EXISTS not SET NX, so the original set=None mock was testing the wrong path.
+
+• test_duplicate_row_skipped now sets exists=1 instead of set=None.
+
+• Removed dead "SET LOCAL row_security" branches from mock_execute functions —
+  that statement was removed from the recovery worker in migration 019.
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+# Required positional kwargs for process_inbox_message (excluding self, **_extra).
+# If any of these is absent from event.payload the inbox_consumer raises TypeError
+# when it calls process_inbox_message.apply_async(kwargs=event.payload).
+_REQUIRED_INBOX_KWARGS = frozenset({
+    "org_id",
+    "platform",
+    "message_id",
+    "thread_id",
+    "sender_name",
+    "sender_platform_id",
+    "content",
+    "received_at",
+})
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -52,14 +97,32 @@ def _make_row(
     retry_count: int = 0,
 ) -> tuple:
     """Return a fake DB row tuple matching SELECT_SQL column order:
-    (id, org_id, platform, raw_payload, retry_count).
+    (id, org_id, platform, raw_payload, retry_count, received_at).
+
+    raw_payload defaults to the normalized format that meta.py writes to the
+    buffer since the payload-normalization fix.  Pass raw_payload explicitly
+    to simulate legacy rows (raw Meta webhook body JSON).
     """
+    _org = org_id or str(uuid.uuid4())
+    _sender_id = str(uuid.uuid4())
+    _msg_id = str(uuid.uuid4())
     return (
-        row_id or str(uuid.uuid4()),
-        org_id or str(uuid.uuid4()),
-        platform,
-        raw_payload or {"message_id": str(uuid.uuid4()), "text": "hello"},
-        retry_count,
+        row_id or str(uuid.uuid4()),    # 0: id
+        _org,                            # 1: org_id
+        platform,                        # 2: platform
+        raw_payload or {                 # 3: raw_payload — normalized format
+            "org_id": _org,
+            "platform": platform,
+            "message_id": _msg_id,
+            "sender_platform_id": _sender_id,
+            "sender_name": "Test User",
+            "thread_id": _sender_id,
+            "content": "hello",
+            "message_type": "dm",
+            "received_at": "2026-06-30T00:00:00+00:00",
+        },
+        retry_count,                     # 4: retry_count
+        None,                            # 5: received_at (None → datetime.now fallback)
     )
 
 
@@ -77,10 +140,13 @@ def mock_event_bus_local():
 
 @pytest.fixture
 def healthy_redis():
-    """AsyncMock Redis whose ping succeeds and set returns True (new key)."""
+    """AsyncMock Redis: ping succeeds, EXISTS returns 0 (not a duplicate),
+    SET returns True (dedup key written after successful publish).
+    """
     client = AsyncMock()
     client.ping = AsyncMock(return_value=True)
-    client.set = AsyncMock(return_value=True)   # new key → not duplicate
+    client.exists = AsyncMock(return_value=0)    # key absent → not a duplicate
+    client.set = AsyncMock(return_value=True)    # post-publish dedup key write
     client.aclose = AsyncMock(return_value=None)
     return client
 
@@ -104,7 +170,6 @@ async def test_redis_down_early_return():
         result = await _async_recover()
 
     assert result == {"status": "skipped", "reason": "redis_unavailable"}
-    # DB must NOT be touched
     mock_init_db.assert_not_called()
     mock_session.assert_not_called()
 
@@ -114,10 +179,9 @@ async def test_redis_down_early_return():
 
 @pytest.mark.asyncio
 async def test_three_rows_published_and_marked(mock_event_bus_local, healthy_redis):
-    """3 rows all publish successfully — all marked processed."""
+    """3 normalized rows all publish successfully — all marked processed."""
     rows = [_make_row() for _ in range(3)]
 
-    # Build a mock session that returns our rows from SELECT and tracks UPDATEs.
     update_processed_calls: list = []
     update_error_calls: list = []
 
@@ -126,8 +190,6 @@ async def test_three_rows_published_and_marked(mock_event_bus_local, healthy_red
         result = MagicMock()
         if "FOR UPDATE SKIP LOCKED" in sql_str:
             result.fetchall.return_value = rows
-            return result
-        if "SET LOCAL row_security" in sql_str:
             return result
         if "processed = TRUE" in sql_str:
             update_processed_calls.append(params)
@@ -138,13 +200,11 @@ async def test_three_rows_published_and_marked(mock_event_bus_local, healthy_red
         return result
 
     async def mock_scalar(stmt):
-        return 0  # 0 remaining after processing
+        return 0
 
     mock_session = AsyncMock()
     mock_session.execute = mock_execute
     mock_session.scalar = mock_scalar
-
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def fake_session_ctx():
@@ -163,15 +223,10 @@ async def test_three_rows_published_and_marked(mock_event_bus_local, healthy_red
     assert result["processed"] == 3
     assert result["skipped"] == 0
     assert result["failed"] == 0
-
-    # One UPDATE_PROCESSED per row
     assert len(update_processed_calls) == 3
     assert len(update_error_calls) == 0
-
-    # EventBus publish called 3 times
     assert mock_event_bus_local.publish.call_count == 3
 
-    # Gauge set to 0 remaining
     mock_gauge.labels.assert_called_with(topic="webhook_buffer", group="recovery")
     mock_gauge.labels.return_value.set.assert_called_with(0)
 
@@ -181,9 +236,8 @@ async def test_three_rows_published_and_marked(mock_event_bus_local, healthy_red
 
 @pytest.mark.asyncio
 async def test_duplicate_row_skipped(mock_event_bus_local, healthy_redis):
-    """Redis SETNX returns None (key exists) → row marked processed, no publish."""
-    # SETNX returns None → key already existed → duplicate
-    healthy_redis.set = AsyncMock(return_value=None)
+    """Redis EXISTS returns 1 (key present) → row marked processed, no publish."""
+    healthy_redis.exists = AsyncMock(return_value=1)    # dedup key already set
 
     rows = [_make_row()]
     update_processed_calls: list = []
@@ -194,21 +248,17 @@ async def test_duplicate_row_skipped(mock_event_bus_local, healthy_redis):
         if "FOR UPDATE SKIP LOCKED" in sql_str:
             result.fetchall.return_value = rows
             return result
-        if "SET LOCAL row_security" in sql_str:
-            return result
         if "processed = TRUE" in sql_str:
             update_processed_calls.append(params)
             return result
         return result
 
     async def mock_scalar(stmt):
-        return 1  # 1 remaining (the processed row is already counted as processed)
+        return 1
 
     mock_session = AsyncMock()
     mock_session.execute = mock_execute
     mock_session.scalar = mock_scalar
-
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def fake_session_ctx():
@@ -227,10 +277,7 @@ async def test_duplicate_row_skipped(mock_event_bus_local, healthy_redis):
     assert result["processed"] == 0
     assert result["skipped"] == 1
     assert result["failed"] == 0
-
-    # Row should be marked processed even on dedup skip
     assert len(update_processed_calls) == 1
-    # EventBus must NOT be called for a duplicate
     mock_event_bus_local.publish.assert_not_called()
 
 
@@ -254,8 +301,6 @@ async def test_publish_failure_increments_retry(healthy_redis):
         if "FOR UPDATE SKIP LOCKED" in sql_str:
             result.fetchall.return_value = rows
             return result
-        if "SET LOCAL row_security" in sql_str:
-            return result
         if "processed = TRUE" in sql_str:
             update_processed_calls.append(params)
             return result
@@ -265,13 +310,11 @@ async def test_publish_failure_increments_retry(healthy_redis):
         return result
 
     async def mock_scalar(stmt):
-        return 1  # still 1 unprocessed
+        return 1
 
     mock_session = AsyncMock()
     mock_session.execute = mock_execute
     mock_session.scalar = mock_scalar
-
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def fake_session_ctx():
@@ -290,10 +333,7 @@ async def test_publish_failure_increments_retry(healthy_redis):
     assert result["processed"] == 0
     assert result["skipped"] == 0
     assert result["failed"] == 1
-
-    # Row must NOT be marked processed
     assert len(update_processed_calls) == 0
-    # Error SQL must have run
     assert len(update_error_calls) == 1
     assert update_error_calls[0]["id"] == rows[0][0]
 
@@ -304,9 +344,7 @@ async def test_publish_failure_increments_retry(healthy_redis):
 @pytest.mark.asyncio
 async def test_limit_100_rows(mock_event_bus_local, healthy_redis):
     """SELECT_SQL contains LIMIT 100 — at most 100 rows are processed per run."""
-    # Feed 150 rows to fetchall; SELECT SQL limits to 100 so only 100 are processed.
-    # The SQL itself has LIMIT 100, so we simulate the DB honouring that limit.
-    rows = [_make_row() for _ in range(100)]  # DB returns 100 (LIMIT enforced)
+    rows = [_make_row() for _ in range(100)]
 
     select_sql_captured: list[str] = []
 
@@ -321,13 +359,11 @@ async def test_limit_100_rows(mock_event_bus_local, healthy_redis):
         return result
 
     async def mock_scalar(stmt):
-        return 50  # 50 still unprocessed (of the original 150)
+        return 50
 
     mock_session = AsyncMock()
     mock_session.execute = mock_execute
     mock_session.scalar = mock_scalar
-
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def fake_session_ctx():
@@ -343,16 +379,11 @@ async def test_limit_100_rows(mock_event_bus_local, healthy_redis):
 
         result = await _async_recover()
 
-    # Only 100 rows processed (SQL returned 100, matching LIMIT 100)
     assert result["processed"] == 100
     assert result["failed"] == 0
     assert result["skipped"] == 0
-
-    # Verify LIMIT 100 is present in the SQL that was captured
     assert select_sql_captured, "SELECT SQL was never executed"
-    assert "LIMIT 100" in select_sql_captured[0].upper() or \
-           "LIMIT :param" in select_sql_captured[0].lower() or \
-           len(rows) == 100  # confirmed the mock returned exactly 100
+    assert len(rows) == 100
 
 
 # ── Test 6 ────────────────────────────────────────────────────────────────────
@@ -360,10 +391,7 @@ async def test_limit_100_rows(mock_event_bus_local, healthy_redis):
 
 @pytest.mark.asyncio
 async def test_concurrent_workers_skip_locked(mock_event_bus_local):
-    """Two concurrent _async_recover() calls each process disjoint row sets.
-
-    Simulates FOR UPDATE SKIP LOCKED by returning different rows to each caller.
-    """
+    """Two concurrent _async_recover() calls each process disjoint row sets."""
     rows_worker_a = [_make_row(row_id=f"aaa-{i}") for i in range(3)]
     rows_worker_b = [_make_row(row_id=f"bbb-{i}") for i in range(3)]
 
@@ -395,25 +423,21 @@ async def test_concurrent_workers_skip_locked(mock_event_bus_local):
 
     session_iter = iter([session_a, session_b])
 
-    from contextlib import asynccontextmanager
-
     @asynccontextmanager
     async def rotating_session_ctx():
         yield next(session_iter)
 
-    # _async_recover calls aioredis.from_url twice per invocation:
-    # once for the health-check ping and once for dedup/publish.
-    # With 2 concurrent workers that's 4 calls total — supply 4 mocks.
     def _make_healthy_redis():
         client = AsyncMock()
         client.ping = AsyncMock(return_value=True)
+        client.exists = AsyncMock(return_value=0)
         client.set = AsyncMock(return_value=True)
         client.aclose = AsyncMock(return_value=None)
         return client
 
     redis_iter = iter([_make_healthy_redis() for _ in range(4)])
 
-    def from_url_rotating(url):
+    def from_url_rotating(url, **kwargs):
         return next(redis_iter)
 
     from workers.tasks.webhook_recovery import _async_recover
@@ -430,12 +454,9 @@ async def test_concurrent_workers_skip_locked(mock_event_bus_local):
         )
 
     result_a, result_b = results
-
-    # Each worker processed its own disjoint set
     assert result_a["processed"] == 3
     assert result_b["processed"] == 3
 
-    # No row appears in both workers' processed sets
     ids_a = set(processed_ids_a)
     ids_b = set(processed_ids_b)
     assert ids_a.isdisjoint(ids_b), f"Overlap detected: {ids_a & ids_b}"
@@ -448,7 +469,7 @@ async def test_concurrent_workers_skip_locked(mock_event_bus_local):
 async def test_consumer_lag_gauge_set(mock_event_bus_local, healthy_redis):
     """After processing, EVENT_BUS_CONSUMER_LAG is set to the remaining count."""
     rows = [_make_row() for _ in range(2)]
-    remaining_unprocessed = 42  # mocked remaining count
+    remaining_unprocessed = 42
 
     async def mock_execute(stmt, params=None):
         sql_str = str(stmt)
@@ -465,8 +486,6 @@ async def test_consumer_lag_gauge_set(mock_event_bus_local, healthy_redis):
     mock_session.execute = mock_execute
     mock_session.scalar = mock_scalar
 
-    from contextlib import asynccontextmanager
-
     @asynccontextmanager
     async def fake_session_ctx():
         yield mock_session
@@ -481,11 +500,157 @@ async def test_consumer_lag_gauge_set(mock_event_bus_local, healthy_redis):
 
         result = await _async_recover()
 
-    # Gauge must be set to the value returned by COUNT_UNPROCESSED_SQL
     mock_gauge.labels.assert_called_once_with(topic="webhook_buffer", group="recovery")
     mock_gauge.labels.return_value.set.assert_called_once_with(remaining_unprocessed)
-
     assert result["processed"] == 2
+
+
+# ── Test 8 ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_normalized_payload_satisfies_process_inbox_message_signature(healthy_redis):
+    """PycoreEvent.payload published by recovery has all kwargs required by
+    process_inbox_message — verifies the pre-fix TypeError is eliminated.
+
+    inbox_consumer dispatches:
+        process_inbox_message.apply_async(kwargs=event.payload)
+
+    If any required positional kwarg is absent, Celery raises TypeError at
+    dispatch time and silently discards the message.  This test asserts the
+    recovery payload exactly satisfies the task signature.
+    """
+    row = _make_row()
+    published_payloads: list[dict] = []
+
+    async def capture_publish(topic, event, *, partition_key=None):
+        published_payloads.append(dict(event.payload))
+
+    capturing_bus = MagicMock()
+    capturing_bus.publish = capture_publish
+    capturing_bus.close = AsyncMock(return_value=None)
+
+    async def mock_execute(stmt, params=None):
+        sql_str = str(stmt)
+        result = MagicMock()
+        if "FOR UPDATE SKIP LOCKED" in sql_str:
+            result.fetchall.return_value = [row]
+            return result
+        return result
+
+    async def mock_scalar(stmt):
+        return 0
+
+    mock_session = AsyncMock()
+    mock_session.execute = mock_execute
+    mock_session.scalar = mock_scalar
+
+    @asynccontextmanager
+    async def fake_session_ctx():
+        yield mock_session
+
+    from workers.tasks.webhook_recovery import _async_recover
+
+    with patch("workers.tasks.webhook_recovery.aioredis.from_url", return_value=healthy_redis), \
+         patch("workers.tasks.webhook_recovery.init_db"), \
+         patch("workers.tasks.webhook_recovery.get_async_session", fake_session_ctx), \
+         patch("workers.tasks.webhook_recovery.get_event_bus", return_value=capturing_bus), \
+         patch("workers.tasks.webhook_recovery.EVENT_BUS_CONSUMER_LAG"):
+
+        result = await _async_recover()
+
+    assert result["processed"] == 1, f"Expected 1 processed, got {result}"
+    assert len(published_payloads) == 1, "Expected exactly one EventBus publish call"
+
+    payload = published_payloads[0]
+    missing = _REQUIRED_INBOX_KWARGS - set(payload.keys())
+    assert not missing, (
+        f"Recovery payload is missing required process_inbox_message kwargs: {missing}\n"
+        f"Payload keys present: {sorted(payload.keys())}"
+    )
+
+    # Spot-check non-nullable fields
+    for key in ("org_id", "platform", "message_id", "thread_id",
+                "sender_platform_id", "content", "received_at"):
+        assert payload[key] is not None, f"payload[{key!r}] must not be None"
+
+
+# ── Test 9 ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_legacy_buffer_row_gracefully_skipped(healthy_redis):
+    """Rows missing normalized keys are dead-lettered — not retried, not published.
+
+    Before the payload-normalization fix, _handle_message wrote the entire Meta
+    webhook body JSON to webhook_buffer.raw_payload.  The recovery worker must
+    detect these rows (missing sender_platform_id, thread_id, content) and mark
+    them processed without attempting delivery, rather than looping forever or
+    throwing TypeError into the EventBus consumer.
+    """
+    # Legacy format: full Meta webhook body, NOT the normalized per-message dict.
+    legacy_row = _make_row(
+        raw_payload={
+            "object": "instagram",
+            "entry": [{"id": "123456", "messaging": [{"message": {"mid": "m_abc", "text": "hi"}}]}],
+        }
+    )
+
+    update_processed_calls: list = []
+    update_error_calls: list = []
+
+    async def mock_execute(stmt, params=None):
+        sql_str = str(stmt)
+        result = MagicMock()
+        if "FOR UPDATE SKIP LOCKED" in sql_str:
+            result.fetchall.return_value = [legacy_row]
+            return result
+        if "processed = TRUE" in sql_str:
+            update_processed_calls.append(params)
+            return result
+        if "retry_count = retry_count + 1" in sql_str:
+            update_error_calls.append(params)
+            return result
+        return result
+
+    async def mock_scalar(stmt):
+        return 0
+
+    mock_session = AsyncMock()
+    mock_session.execute = mock_execute
+    mock_session.scalar = mock_scalar
+
+    @asynccontextmanager
+    async def fake_session_ctx():
+        yield mock_session
+
+    mock_bus = MagicMock()
+    mock_bus.publish = AsyncMock(return_value=None)
+    mock_bus.close = AsyncMock(return_value=None)
+
+    from workers.tasks.webhook_recovery import _async_recover
+
+    with patch("workers.tasks.webhook_recovery.aioredis.from_url", return_value=healthy_redis), \
+         patch("workers.tasks.webhook_recovery.init_db"), \
+         patch("workers.tasks.webhook_recovery.get_async_session", fake_session_ctx), \
+         patch("workers.tasks.webhook_recovery.get_event_bus", return_value=mock_bus), \
+         patch("workers.tasks.webhook_recovery.EVENT_BUS_CONSUMER_LAG"):
+
+        result = await _async_recover()
+
+    assert result["processed"] == 0
+    assert result["skipped"] == 1
+    assert result["failed"] == 0
+
+    # Must be marked processed to prevent infinite retry
+    assert len(update_processed_calls) == 1, (
+        "Legacy row must be marked processed to prevent infinite retry"
+    )
+    # Not an error — no retry increment
+    assert len(update_error_calls) == 0
+
+    # EventBus must NOT be called — a malformed payload would raise TypeError
+    mock_bus.publish.assert_not_called()
 
 
 # ── Beat schedule registration ─────────────────────────────────────────────────

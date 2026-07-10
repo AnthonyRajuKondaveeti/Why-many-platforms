@@ -57,6 +57,7 @@ Usage
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -71,7 +72,35 @@ _PII_FIELDS: frozenset[str] = frozenset({
     "refresh_token",
 })
 
+# Matches secret values embedded in URL query strings or log message text.
+# Covers access_token=, client_secret=, refresh_token= regardless of case.
+# Min 8 chars to avoid false-positives on short debug values.
+_SECRET_PARAM_RE = re.compile(
+    r"(?i)(access_token|client_secret|refresh_token)=([A-Za-z0-9._~+/=%\-]{8,})",
+)
+
 # ── Custom structlog processors ───────────────────────────────────────────────
+
+
+def _url_secret_scrubber(
+    logger: Any,
+    method: str,
+    event_dict: dict[str, Any],
+) -> dict[str, Any]:
+    """Redact secret values embedded in URL query strings or message text.
+
+    _pii_scrubber removes named fields; this catches patterns like
+    ``access_token=IGAA...`` that appear inside string values — most
+    commonly httpx request-log lines that include the full URL.
+
+    Runs unconditionally at every log level so that DEBUG output in
+    staging never exposes live tokens.
+    """
+    for key in list(event_dict):
+        val = event_dict[key]
+        if isinstance(val, str) and _SECRET_PARAM_RE.search(val):
+            event_dict[key] = _SECRET_PARAM_RE.sub(r"\1=[REDACTED]", val)
+    return event_dict
 
 
 def _pii_scrubber(
@@ -159,7 +188,8 @@ def configure_logging(service_name: str, level: str = "INFO") -> None:
         structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         _add_trace_context,
-        _pii_scrubber,
+        _url_secret_scrubber,   # scrub tokens from URL strings before field removal
+        _pii_scrubber,          # remove named PII fields at INFO+
         structlog.processors.StackInfoRenderer(),
         structlog.processors.ExceptionRenderer(),
     ]
@@ -211,6 +241,11 @@ def configure_logging(service_name: str, level: str = "INFO") -> None:
     # Silence noisy third-party loggers that are not useful in production.
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    # httpx/httpcore log full request URLs at INFO, which exposes any token
+    # passed as a query parameter.  WARNING+ is sufficient (connection errors,
+    # timeouts) — the connector logs its own success/failure at INFO anyway.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:

@@ -62,7 +62,7 @@ class RedisStreamsEventBus:
         batch_size: int = 10,
         claim_interval_ms: int = 60_000,
         stream_maxlen: int = 10_000,
-        group_start_id: str = "$",
+        group_start_id: str = "0",
     ) -> None:
         """Initialise the event bus.
 
@@ -76,11 +76,29 @@ class RedisStreamsEventBus:
                 claimed from dead consumers via XAUTOCLAIM. Requires Redis ≥ 6.2.
             stream_maxlen: Approximate maximum number of entries per stream.
                 Applied on every XADD with the ``~`` modifier to prevent OOM.
-            group_start_id: Position for new consumer group creation.
-                ``"$"`` (default) — consume only messages arriving after group
-                creation; safe for live consumers that don't need history.
-                ``"0"`` — replay all historical messages; use for explicit
-                recovery scenarios only (e.g. rebuilding a read model).
+            group_start_id: Position used the FIRST time a consumer group is
+                created for a given stream key (subscribe()/_ensure_group() is a
+                no-op via BUSYGROUP on every call after that — this id never
+                takes effect again for that stream).
+                ``"0"`` (default) — replay whatever is already in the stream
+                (bounded by stream_maxlen). Required for per-tenant partitioned
+                streams (topic:org_id), where the group is created lazily on
+                whatever poll/rescan first discovers that org's stream. Because
+                the stream itself is auto-created by the org's *first* XADD,
+                using ``"$"`` here means "start past the tail at discovery time"
+                — which silently and permanently drops every message the org
+                published between stream creation and discovery, since a group
+                created after those entries never sees them via XREADGROUP ">"
+                and there is no pending-entry fallback for entries that predate
+                the group. "0" is always safe for a first-time group creation:
+                there is no prior consumer that could have already processed
+                (and would now reprocess) anything.
+                ``"$"`` — consume only messages arriving after group creation.
+                Only correct when the caller can guarantee the group is created
+                before the stream can receive its first write (i.e. no
+                discovery race), e.g. a single well-known non-partitioned topic
+                whose group is provisioned at service startup before publishers
+                are enabled.
         """
         self._redis = redis_client
         self._group = group

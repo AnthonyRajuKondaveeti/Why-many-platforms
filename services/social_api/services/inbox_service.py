@@ -86,6 +86,7 @@ async def set_message_status(
     status: str,
 ):
     """Update the status of a single inbox message and return the updated row."""
+    from sqlalchemy import text  # noqa: PLC0415
     from services.social_api.models.inbox_model import InboxMessage  # noqa: PLC0415
 
     result = await session.execute(
@@ -97,8 +98,22 @@ async def set_message_status(
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found")
 
+    was_unread = (str(message.status) == "unread")
     message.status = status
     await session.flush()
+
+    # Decrement conversation unread_count when a message moves out of unread.
+    # The reply path resets the whole count to 0 — this handles read/snooze.
+    if was_unread and status in ("read", "snoozed") and message.conversation_id:
+        await session.execute(
+            text("""
+                UPDATE conversations
+                SET unread_count = GREATEST(0, unread_count - 1),
+                    updated_at   = now()
+                WHERE id = CAST(:conv_id AS UUID)
+            """),
+            {"conv_id": str(message.conversation_id)},
+        )
 
     logger.info(
         "inbox_service: status updated message_id=%s status=%s org_id=%s",

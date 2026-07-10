@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://pycore:pycore@localhost:5432/pycore"
     event_bus_url: str = "redis://localhost:6379/1"
     instagram_app_secret: str  # required — no default; service refuses to start when unset, preventing fail-open HMAC validation
+    facebook_app_secret: str = ""  # Facebook App secret for HMAC validation; falls back to instagram_app_secret if unset
     meta_webhook_verify_token: str  # required — no default prevents deploying with a known public value
     # Telegram: shared secret set on all bots via setWebhook's secret_token param.
     # Must match TELEGRAM_WEBHOOK_SECRET in the social-api service.

@@ -192,6 +192,16 @@ class TelegramConnector:
             text=request.content,
         )
 
+    async def send_dm(
+        self,
+        account_id: str,
+        token_pair: TokenPair,
+        recipient_id: str,
+        content: str,
+    ) -> ConnectorResult[str]:
+        """Send a DM to a Telegram chat. recipient_id is the chat_id (== user_id for private chats)."""
+        return await self.reply(account_id, token_pair, recipient_id, content)
+
     async def reply(
         self,
         account_id: str,

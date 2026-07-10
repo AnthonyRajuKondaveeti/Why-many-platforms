@@ -53,11 +53,24 @@ async def _async_init() -> None:
     database_url = os.environ.get("DATABASE_URL", "")
     if not database_url:
         return
-    from shared.db.session import init_db, is_db_initialized  # noqa: PLC0415
+    from shared.db.session import get_async_session, init_db, is_db_initialized  # noqa: PLC0415
+    from shared.db.rls import assert_bypassrls  # noqa: PLC0415
     if not is_db_initialized():
         # pool_size=3: one active connection per task + one spare.
         # AI tasks open at most 2 sessions concurrently (upsert+query merged).
         init_db(database_url=database_url, pool_size=3)
+    # Refuse to serve traffic when the connecting role lacks BYPASSRLS.
+    # All Celery workers make cross-tenant queries on tables with FORCE ROW LEVEL
+    # SECURITY (connected_accounts, webhook_buffer).  Without BYPASSRLS every
+    # such query returns zero rows while reporting success.
+    # Roles: pycore_webhook (018), pycore_recovery (019), pycore_token (020);
+    # dev uses pycore (granted BYPASSRLS by migration 018).
+    async with get_async_session() as session:
+        await assert_bypassrls(
+            session,
+            "celery-worker",
+            environment=os.environ.get("ENVIRONMENT", "development"),
+        )
 
 
 @worker_process_shutdown.connect(weak=False)

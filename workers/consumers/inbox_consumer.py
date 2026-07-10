@@ -28,31 +28,41 @@ logger = get_logger(__name__)
 TOPIC = "social.inbox.message_received"
 GROUP = "inbox-workers"
 
-# Safety cap: limits the SCAN result set so a keyspace explosion (e.g. a bug
-# that creates unbounded per-org keys) cannot stall the consumer loop with
-# an O(N) scan that blocks the event loop for minutes.
-_MAX_STREAM_KEYS = 500
+# Warning threshold for the SCAN result count.  This is NOT a hard cap —
+# scanning stops only when all keys are found.  The event loop is never
+# blocked for long: scan_iter(count=200) issues cursor steps of ~200 keys
+# each as separate async round-trips, so even 10,000+ streams complete in
+# ~10 ms of elapsed time while yielding the event loop between every batch.
+#
+# When the stream count grows beyond this threshold it means either (a) the
+# org count genuinely grew, or (b) a bug is creating unbounded keys.  Either
+# way, the WARNING is actionable.  At very large org counts (thousands),
+# deploy additional consumer instances in the same consumer group — Redis
+# distributes pending messages across all active consumers automatically,
+# so no explicit key-range sharding is needed.  Each instance independently
+# scans all stream keys on startup and on the 30-second rescan tick.
+_STREAM_KEY_WARNING_THRESHOLD = 2_000
 
 
 async def _scan_topic_keys(redis_client, topic: str) -> list[str]:
-    """Return Redis stream keys matching {topic}:* up to _MAX_STREAM_KEYS.
+    """Return all Redis stream keys matching {topic}:*.
 
-    ``count=100`` is a hint to Redis that controls the cursor batch size —
-    it does NOT hard-limit results, but keeps each batch small so the event
-    loop is not blocked waiting for a single huge cursor reply.
+    ``count=200`` is a hint to Redis controlling the cursor batch size —
+    it does NOT hard-limit results.  Between batches the event loop yields.
     """
     keys = []
-    async for key in redis_client.scan_iter(match=f"{topic}:*", count=100):
+    async for key in redis_client.scan_iter(match=f"{topic}:*", count=200):
         keys.append(key.decode() if isinstance(key, bytes) else key)
-        if len(keys) >= _MAX_STREAM_KEYS:
-            logger.warning(
-                "inbox_consumer: stream key count reached cap=%d topic=%s — "
-                "some org streams may be excluded; scale with multiple consumer instances",
-                _MAX_STREAM_KEYS, topic,
-            )
-            break
     if not keys:
         keys = [topic]
+    if len(keys) >= _STREAM_KEY_WARNING_THRESHOLD:
+        logger.warning(
+            "inbox_consumer: %d stream keys for topic=%s — investigate for "
+            "key explosion or deploy additional consumer instances in the "
+            "same consumer group (Redis distributes messages automatically, "
+            "no shard-range configuration required)",
+            len(keys), topic,
+        )
     return keys
 
 

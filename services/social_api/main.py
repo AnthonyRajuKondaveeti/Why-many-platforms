@@ -50,11 +50,13 @@ from prometheus_client import make_asgi_app
 from services.social_api.config import Settings
 from services.social_api.routers import (
     accounts_router,
+    ai_content_router,
     ai_suggestions_router,
     analytics_router,
     conversation_router,
     health_router,
     inbox_router,
+    knowledge_base_router,
     leads_router,
     oauth_router,
     posts_router,
@@ -248,6 +250,16 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         ai_suggestions_router.router,
+        prefix="/api/v1",
+        dependencies=_jwt,
+    )
+    app.include_router(
+        ai_content_router.router,
+        prefix="/api/v1",
+        dependencies=_jwt,
+    )
+    app.include_router(
+        knowledge_base_router.router,
         prefix="/api/v1",
         dependencies=_jwt,
     )

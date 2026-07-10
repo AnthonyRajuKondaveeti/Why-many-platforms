@@ -25,7 +25,7 @@ depends_on = None
 def upgrade() -> None:
     # ── 1. Conversations table ────────────────────────────────────────────────
     op.execute("""
-        CREATE TABLE conversations (
+        CREATE TABLE IF NOT EXISTS conversations (
             id                      UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
             org_id                  UUID        NOT NULL,
             platform                platform_type NOT NULL,
@@ -42,23 +42,23 @@ def upgrade() -> None:
     """)
 
     op.execute("""
-        CREATE UNIQUE INDEX uq_conversations_org_platform_contact
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_conversations_org_platform_contact
         ON conversations (org_id, platform, contact_platform_id)
     """)
 
     op.execute("""
-        CREATE INDEX idx_conversations_org_last_message
+        CREATE INDEX IF NOT EXISTS idx_conversations_org_last_message
         ON conversations (org_id, last_message_at DESC)
     """)
 
     # ── 2. Link inbox_messages → conversations ────────────────────────────────
     op.execute("""
         ALTER TABLE inbox_messages
-        ADD COLUMN conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL
+        ADD COLUMN IF NOT EXISTS conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL
     """)
 
     op.execute("""
-        CREATE INDEX idx_inbox_messages_conversation_id
+        CREATE INDEX IF NOT EXISTS idx_inbox_messages_conversation_id
         ON inbox_messages (conversation_id)
         WHERE conversation_id IS NOT NULL
     """)
@@ -93,7 +93,7 @@ def upgrade() -> None:
             SELECT DISTINCT ON (org_id, platform, sender_platform_id)
                 org_id, platform, sender_platform_id,
                 body                                        AS last_message_body,
-                CASE WHEN metadata_->>'direction' = 'outbound'
+                CASE WHEN metadata->>'direction' = 'outbound'
                      THEN 'outbound' ELSE 'inbound' END    AS last_message_direction,
                 created_at                                  AS last_message_at
             FROM clean_msgs
@@ -105,7 +105,7 @@ def upgrade() -> None:
             FROM clean_msgs
             WHERE sender_name IS NOT NULL
               AND sender_name != 'You'
-              AND (metadata_->>'direction' IS NULL OR metadata_->>'direction' != 'outbound')
+              AND (metadata->>'direction' IS NULL OR metadata->>'direction' != 'outbound')
             ORDER BY org_id, platform, sender_platform_id, created_at DESC
         ),
         unread_counts AS (

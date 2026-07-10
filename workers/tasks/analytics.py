@@ -26,6 +26,20 @@ Tokens are decrypted outside the DB session to avoid holding a connection
 during the secrets API round-trip (same pattern as publishing.py). Snapshots
 capture all required fields while the session is open; the session is then
 closed before any IO-bound work begins.
+
+Per-platform analytics support
+───────────────────────────────
+_get_connector() previously only handled 'instagram', raising ValueError for
+every other platform — the connector call for any other platform's post would
+have raised uncaught inside this loop. Instagram, Facebook, and LinkedIn all
+have real fetch_analytics() implementations and are wired in. Telegram and
+WhatsApp connectors are also wired in even though their fetch_analytics()
+always returns error_code="not_supported" (no public engagement API on either
+platform) — that's a normal, handled connector failure, not a crash. X and
+YouTube connectors have no fetch_analytics() method at all; _get_connector()
+returns None for those two platforms, and the caller checks for None before
+ever calling fetch_analytics(), skipping the post with a log line instead of
+risking an AttributeError.
 """
 
 from __future__ import annotations
@@ -195,6 +209,15 @@ async def _pull_analytics_async() -> dict:
                 )
 
                 connector = _get_connector(snap["platform"], secret_provider)
+                if connector is None:
+                    logger.info(
+                        "analytics: platform has no analytics support — skipping post. "
+                        "post_id=%s platform=%s",
+                        snap["post_id"], snap["platform"],
+                    )
+                    total_skipped += 1
+                    continue
+
                 connector_result = await connector.fetch_analytics(
                     snap["account_id"], token_pair, snap["platform_post_id"]
                 )
@@ -277,13 +300,44 @@ def _analytics_snapshot(post: object) -> dict | None:
     }
 
 
-def _get_connector(platform: str, secret_provider: object) -> object:
+def _get_connector(platform: str, secret_provider: object) -> object | None:
+    """Return the platform connector for *platform*, or None if that platform
+    has no fetch_analytics() method at all (X, YouTube — calling it would raise
+    AttributeError rather than a handled ConnectorResult). Callers must check
+    for None before invoking fetch_analytics.
+
+    Telegram and WhatsApp connectors are still returned even though their
+    fetch_analytics() always responds with error_code="not_supported" — that's
+    a real, gracefully-handled ConnectorResult failure the caller's existing
+    "connector error — skipping post" branch already deals with correctly.
+    """
     if platform == "instagram":
         from shared.connectors.instagram import InstagramConnector  # noqa: PLC0415
         return InstagramConnector(
             client_id=os.environ.get("INSTAGRAM_CLIENT_ID", ""),
             secret_provider=secret_provider,
         )
+    if platform == "facebook":
+        from shared.connectors.facebook import FacebookConnector  # noqa: PLC0415
+        return FacebookConnector(
+            client_id=os.environ.get("FACEBOOK_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+    if platform == "linkedin":
+        from shared.connectors.linkedin import LinkedInConnector  # noqa: PLC0415
+        return LinkedInConnector(
+            client_id=os.environ.get("LINKEDIN_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+    if platform == "telegram":
+        from shared.connectors.telegram import TelegramConnector  # noqa: PLC0415
+        return TelegramConnector()
+    if platform == "whatsapp":
+        from shared.connectors.whatsapp import WhatsAppConnector  # noqa: PLC0415
+        return WhatsAppConnector()
+    if platform in ("x", "youtube"):
+        # Neither connector implements fetch_analytics() at all.
+        return None
     raise ValueError(f"Unsupported platform: {platform!r}")
 
 

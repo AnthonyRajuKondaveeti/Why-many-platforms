@@ -63,6 +63,15 @@ class ConnectedAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
         comment="Human-readable handle for display only — not used in queries.",
     )
+    platform_business_id: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Instagram only: the Facebook-Page-linked Business Account ID, "
+            "used to resolve inbound webhooks whose entry.id differs from "
+            "platform_user_id (the Instagram Login ID used for API calls)."
+        ),
+    )
 
     # ── Encrypted OAuth credentials ──────────────────────────────────────────
     # BYTEA — AES-256-GCM ciphertext. NEVER store plaintext here.

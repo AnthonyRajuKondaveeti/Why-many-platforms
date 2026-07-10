@@ -8,7 +8,7 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str
-    database_pool_size: int = 20
+    database_pool_size: int = 5   # keep small — PgBouncer multiplexes onto 20 real connections
 
     # Redis
     redis_url: str
@@ -69,8 +69,8 @@ class Settings(BaseSettings):
     base_url: str = "http://localhost:8000"
     frontend_url: str = "http://localhost:3000"
 
-    # CORS
-    cors_origins: list[str] = []
+    # CORS — always include the local frontend so dev works without a .env override
+    cors_origins: list[str] = ["http://localhost:3000", "http://localhost:5173"]
 
     # Observability
     otel_endpoint: str = ""

@@ -1,20 +1,28 @@
 """post_service — Business logic for composing, scheduling, and cancelling posts.
 
 State machine enforced here:
-  DRAFT → SCHEDULED → PUBLISHING → PUBLISHED
-                               ↘ FAILED
-  DRAFT | SCHEDULED → CANCELLED  (via DELETE endpoint)
+  SCHEDULED → PUBLISHING → PUBLISHED
+                       ↘ FAILED
+  SCHEDULED → CANCELLED  (via DELETE endpoint)
+
+Every post is created directly in SCHEDULED (with scheduled_for either the
+caller's future timestamp or now() for immediate publish) — there is no DRAFT
+intermediate, because nothing ever promotes a DRAFT row: the Celery beat
+(schedule_due_posts) only queries status='scheduled'. DRAFT remains a valid
+enum value (and the posts table's column default) for rows created outside
+this service, but create_post/update_post never assign it.
 
 The "never publish twice" guarantee is upheld by treating PUBLISHING as a
 distributed lock: the Celery worker sets status=PUBLISHING in a single
 UPDATE … WHERE status='scheduled' before touching any platform API.  This
-service only manages the pre-publish states (DRAFT / SCHEDULED / CANCELLED).
+service only manages the pre-publish states (SCHEDULED / CANCELLED).
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException
@@ -97,8 +105,16 @@ async def create_post(
 ) -> Post:
     """Create a new post.
 
-    - scheduled_for=None  → status SCHEDULED (immediate queue)
-    - scheduled_for set   → status DRAFT (queued by Celery beat when time arrives)
+    Every post is created directly in status SCHEDULED — there is no DRAFT
+    intermediate to promote later, because the Celery beat (schedule_due_posts,
+    workers/tasks/publishing.py) only ever queries status='scheduled'; a
+    DRAFT row would sit forever with nothing to transition it.
+
+    - scheduled_for=None → scheduled_for stamped to now() (immediate "publish
+      now"; also required by migration 021's
+      chk_posts_scheduled_for_required_when_scheduled CHECK constraint, which
+      forbids status='scheduled' with a NULL scheduled_for)
+    - scheduled_for set  → stored as-is; the beat picks it up once it's due
     """
     from services.social_api.models.account_model import ConnectedAccount  # noqa: PLC0415
 
@@ -112,7 +128,8 @@ async def create_post(
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
 
-    status = PostStatus.SCHEDULED if scheduled_for is None else PostStatus.DRAFT
+    status = PostStatus.SCHEDULED
+    effective_scheduled_for = scheduled_for if scheduled_for is not None else datetime.now(UTC)
 
     post = Post(
         org_id=org_id,
@@ -121,7 +138,7 @@ async def create_post(
         status=status,
         body=content,
         media_urls=media_urls,
-        scheduled_for=scheduled_for,
+        scheduled_for=effective_scheduled_for,
         platform_options=platform_options,
     )
     session.add(post)
@@ -167,9 +184,10 @@ async def update_post(
     explicitly included in the PATCH body.  Fields absent from the dict are
     left unchanged.
 
-    If 'scheduled_for' is in updates, the status is recalculated:
-      - None  → SCHEDULED (publish immediately)
-      - value → DRAFT (publish at that time)
+    If 'scheduled_for' is in updates, status stays/becomes SCHEDULED (there is
+    no DRAFT intermediate — see create_post's docstring for why):
+      - None  → scheduled_for stamped to now() (publish immediately)
+      - value → stored as-is (publish at that time)
     """
     post = await _get_post_for_org(session, post_id, org_id)
 
@@ -184,8 +202,11 @@ async def update_post(
         setattr(post, field, value)
 
     if "scheduled_for" in updates:
-        new_status = PostStatus.SCHEDULED if updates["scheduled_for"] is None else PostStatus.DRAFT
-        post.status = new_status
+        post.status = PostStatus.SCHEDULED
+        if updates["scheduled_for"] is None:
+            # Same invariant as create_post: a SCHEDULED row must carry a
+            # concrete scheduled_for (migration 021's CHECK constraint).
+            post.scheduled_for = datetime.now(UTC)
 
     await session.flush()
     await session.refresh(post)
@@ -315,12 +336,22 @@ async def create_reply(
         platform=message.platform,
         post_type=PostType.REPLY,
         status=PostStatus.SCHEDULED,
+        # Immediate send, not a future schedule — but status=SCHEDULED requires
+        # a non-NULL scheduled_for (migration 021's check constraint). Using
+        # "now" also means the beat's scheduled_for<=now() poll can pick this
+        # up as a genuine fallback if the direct celery dispatch below fails,
+        # matching what inbox_router.py's reply_to_message already documents.
+        scheduled_for=datetime.now(UTC),
         body=content,
         thread_id=thread_id,
         in_reply_to_message_id=message.id,
         platform_options=reply_platform_options,
     )
     session.add(post)
+    # Flush now so post.id (server-generated) is available below for the
+    # outbound InboxMessage's post_id FK — don't rely on the next raw
+    # session.execute() call to autoflush it implicitly.
+    await session.flush()
 
     # Update the conversation's last-message snapshot and reset unread count.
     from sqlalchemy import text as _sa_text  # noqa: PLC0415
@@ -358,6 +389,7 @@ async def create_reply(
         sender_name="You",
         body=content,
         conversation_id=conv_id,
+        post_id=post.id,
         metadata_={"thread_id": thread_id, "direction": "outbound"},
     )
     session.add(outbound)

@@ -55,3 +55,6 @@ TOPIC_TOKEN_REFRESHED = "social.account.token_refreshed"
 TOPIC_TOKEN_EXPIRED = "social.account.token_expired"
 TOPIC_ACCOUNT_CONNECTED = "social.account.connected"
 TOPIC_ACCOUNT_DISCONNECTED = "social.account.disconnected"
+
+# Knowledge base topics
+TOPIC_KB_DOC_STATUS = "social.kb.doc_status"

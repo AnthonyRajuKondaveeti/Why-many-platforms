@@ -306,12 +306,55 @@ class FacebookConnector:
         self,
         current_token_pair: TokenPair,
     ) -> ConnectorResult[TokenPair]:
-        """Page access tokens are permanent — return unchanged.
+        """Refresh a long-lived Facebook user token via fb_exchange_token.
 
-        If the user token underlying a Page token needs renewal the user must
-        re-authorize (revocation triggers TOPIC_ACCOUNT_DISCONNECTED via webhook).
+        Long-lived user tokens are valid for 60 days.  Calling this endpoint
+        before expiry resets the 60-day window (no new token is issued for
+        permanent Page tokens, but user tokens stored directly must be renewed).
+
+        Reference: developers.facebook.com/docs/facebook-login/guides/access-tokens/get-long-lived/
         """
-        return ConnectorResult.ok(current_token_pair)
+        try:
+            client_secret = await self._secret_provider.get(_CLIENT_SECRET_KEY)
+        except Exception as exc:
+            return ConnectorResult.err("config_error", f"Missing Facebook client secret: {exc}")
+
+        try:
+            resp = await self._http.get(
+                _TOKEN_URL,
+                params={
+                    "grant_type": "fb_exchange_token",
+                    "client_id": self._client_id,
+                    "client_secret": client_secret,
+                    "fb_exchange_token": current_token_pair.access_token,
+                },
+            )
+        except httpx.RequestError as exc:
+            return ConnectorResult.err("network_error", f"token refresh failed: {type(exc).__name__}")
+
+        if resp.status_code in (400, 401):
+            return ConnectorResult.err("unauthorized", "Facebook token revoked or expired")
+        if resp.status_code != 200:
+            return ConnectorResult.err(
+                "platform_error", f"fb_exchange_token returned {resp.status_code}"
+            )
+
+        body = resp.json()
+        new_access_token: str = body.get("access_token", "")
+        if not new_access_token:
+            return ConnectorResult.err("platform_error", "fb_exchange_token returned no access_token")
+
+        expires_in = int(body.get("expires_in", _LONG_LIVED_TOKEN_TTL_DAYS * 86400))
+        return ConnectorResult.ok(
+            TokenPair(
+                access_token=new_access_token,
+                refresh_token=None,    # Facebook long-lived tokens carry no refresh token
+                platform_user_id=current_token_pair.platform_user_id,
+                platform_username=current_token_pair.platform_username,
+                expires_at=datetime.now(UTC) + timedelta(seconds=expires_in),
+                scopes=current_token_pair.scopes,
+            )
+        )
 
     # ── Publishing ─────────────────────────────────────────────────────────────
 

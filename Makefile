@@ -1,7 +1,7 @@
 .PHONY: install lint test migrate \
         docker-up docker-down docker-test docker-obs \
         worker-all worker-publishing worker-ai worker-inbox \
-        worker-analytics worker-token worker-beat \
+        worker-analytics worker-token worker-webhook-recovery worker-beat \
         lock check-imports
 
 # ── Development setup ─────────────────────────────────────────────────────────
@@ -66,6 +66,11 @@ worker-analytics:
 worker-token:
 	celery -A workers.celery.app worker \
 		--queues=token_refresh_queue -c 2 --prefetch-multiplier=1 --loglevel=info
+
+# Connects as pycore_recovery, not pycore_app — see docker-compose.yml
+worker-webhook-recovery:
+	celery -A workers.celery.app worker \
+		--queues=webhook_recovery_queue -c 2 --prefetch-multiplier=1 --loglevel=info
 
 # Beat scheduler — run EXACTLY ONE process; never scale horizontally
 worker-beat:

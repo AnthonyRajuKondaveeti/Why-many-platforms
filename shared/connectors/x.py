@@ -13,6 +13,7 @@ from shared.connectors.base import (
     AnalyticsData,
     ConnectorResult,
     InboxMessage,
+    PublishRequest,
     PublishResult,
     TokenPair,
 )
@@ -147,12 +148,28 @@ class XConnector:
             scopes=token_data.get("scope", "").split(),
         ))
 
-    async def publish_post(self, access_token: str, content: str) -> ConnectorResult[str]:
+    async def publish_post(
+        self,
+        account_id: str,
+        token_pair: TokenPair,
+        request: PublishRequest,
+    ) -> ConnectorResult[PublishResult]:
+        """Publish a tweet.
+
+        Matches the BaseSocialConnector Protocol's publish_post signature
+        (shared/connectors/base.py:268-285) and the call convention every
+        other connector implements and workers/tasks/publishing.py:581-589
+        actually uses. Previously this method took (access_token: str,
+        content: str) directly — incompatible with the real worker call,
+        which raised TypeError after the post's point-of-no-return
+        status='publishing' write (see docs/audit/2026-Q3-audit.md, Flow 2,
+        issue #3).
+        """
         try:
             resp = await self._http.post(
                 _TWEETS_URL,
-                json={"text": content},
-                headers={"Authorization": f"Bearer {access_token}"},
+                json={"text": request.content},
+                headers={"Authorization": f"Bearer {token_pair.access_token}"},
             )
         except httpx.HTTPError as exc:
             return ConnectorResult.err("network_error", str(exc))
@@ -160,8 +177,10 @@ class XConnector:
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("retry-after", 60))
             return ConnectorResult.err("rate_limited", "Rate limited", retry_after=retry_after)
+        if resp.status_code in (401, 403):
+            return ConnectorResult.err("unauthorized", f"Tweet failed: {resp.text}")
         if resp.status_code not in (200, 201):
             return ConnectorResult.err("platform_error", f"Tweet failed: {resp.text}")
 
         tweet_id = resp.json().get("data", {}).get("id", "")
-        return ConnectorResult.ok(tweet_id)
+        return ConnectorResult.ok(PublishResult(platform_post_id=tweet_id))

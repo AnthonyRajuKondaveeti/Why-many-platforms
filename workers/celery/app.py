@@ -2,16 +2,31 @@
 
 Queue layout
 ────────────
-┌─────────────────────┬─────────────┬──────────┬──────────────────────────────┐
-│ Queue               │ Concurrency │ Prefetch │ Workload                     │
-├─────────────────────┼─────────────┼──────────┼──────────────────────────────┤
-│ publishing_queue    │ 4           │ 1        │ OAuth-signed platform posts  │
-│ ai_queue            │ 2           │ 1        │ LLM inference, embeddings    │
-│ inbox_queue         │ 8           │ 4        │ Incoming message processing  │
-│ analytics_queue     │ 2           │ 1        │ Metrics pull & aggregation   │
-│ token_refresh_queue │ 2           │ 1        │ OAuth token refresh sweeps   │
-│ leads_queue         │ 2           │ 1        │ CRM lead sync (HubSpot)      │
-└─────────────────────┴─────────────┴──────────┴──────────────────────────────┘
+┌───────────────────────┬─────────────┬──────────┬──────────────────────────────────────┐
+│ Queue                 │ Concurrency │ Prefetch │ Workload                             │
+├───────────────────────┼─────────────┼──────────┼──────────────────────────────────────┤
+│ publishing_queue      │ 4           │ 1        │ OAuth-signed platform posts,         │
+│                       │             │          │ publishing recovery beat sweep       │
+│ ai_queue              │ 2           │ 1        │ LLM inference, embeddings            │
+│ inbox_queue           │ 8           │ 4        │ Incoming message processing          │
+│ analytics_queue       │ 2           │ 1        │ Metrics pull & aggregation           │
+│ token_refresh_queue   │ 2           │ 1        │ OAuth token refresh sweeps           │
+│                       │             │          │ (celery-token-refresh, dedicated)    │
+│ leads_queue           │ 2           │ 1        │ CRM lead sync (HubSpot)              │
+│ webhook_recovery_queue│ 2           │ 1        │ Drain webhook_buffer fallback table  │
+│                       │             │          │ (celery-webhook-recovery, dedicated) │
+└───────────────────────┴─────────────┴──────────┴──────────────────────────────────────┘
+
+token_refresh_queue runs on a DEDICATED worker (celery-token-refresh) so that a
+long analytics_queue pull cannot starve the 30-minute OAuth token refresh sweep.
+analytics_queue and leads_queue share celery-background (both are non-latency-sensitive).
+
+webhook_recovery_queue also runs on a DEDICATED worker (celery-webhook-recovery),
+connecting as the pycore_recovery role instead of pycore_app. process_webhook_buffer
+needs pycore_recovery's cross-tenant BYPASSRLS grant on webhook_buffer; it used to
+share inbox_queue (and therefore pycore_app) with process_inbox_message, which has
+no grants on webhook_buffer at all — see docs/audit/2026-Q3-audit.md, Flow 6 +
+issue #1, now resolved by this dedicated queue/worker/role split.
 
 Routing
 ───────
@@ -39,10 +54,13 @@ concurrency limits independently:
     --queues inbox_queue -c 8 --prefetch-multiplier 4
 
   celery -A workers.celery.app worker \
-    --queues analytics_queue -c 2 --prefetch-multiplier 1
+    --queues analytics_queue,leads_queue -c 2 --prefetch-multiplier 1
 
   celery -A workers.celery.app worker \
     --queues token_refresh_queue -c 2 --prefetch-multiplier 1
+
+  celery -A workers.celery.app worker \
+    --queues webhook_recovery_queue -c 2 --prefetch-multiplier 1
 
 In development a single worker with --queues=* is fine.
 In production use separate Deployments (K8s) or supervisord programs.
@@ -114,6 +132,11 @@ QUEUES: tuple[Queue, ...] = (
         exchange=_default_exchange,
         routing_key="leads_queue",
     ),
+    Queue(
+        "webhook_recovery_queue",
+        exchange=_default_exchange,
+        routing_key="webhook_recovery_queue",
+    ),
 )
 
 # ── Task routing — explicit queue per task module prefix ──────────────────────
@@ -123,12 +146,13 @@ QUEUES: tuple[Queue, ...] = (
 # by passing queue= to apply_async().
 
 TASK_ROUTES: dict[str, dict[str, str]] = {
-    "workers.tasks.publishing.*": {"queue": "publishing_queue"},
-    "workers.tasks.ai.*":         {"queue": "ai_queue"},
-    "workers.tasks.inbox.*":      {"queue": "inbox_queue"},
-    "workers.tasks.analytics.*":  {"queue": "analytics_queue"},
-    "workers.tasks.token.*":      {"queue": "token_refresh_queue"},
-    "workers.tasks.leads.*":      {"queue": "leads_queue"},
+    "workers.tasks.publishing.*":        {"queue": "publishing_queue"},
+    "workers.tasks.ai.*":                {"queue": "ai_queue"},
+    "workers.tasks.inbox.*":             {"queue": "inbox_queue"},
+    "workers.tasks.analytics.*":         {"queue": "analytics_queue"},
+    "workers.tasks.token.*":             {"queue": "token_refresh_queue"},
+    "workers.tasks.leads.*":             {"queue": "leads_queue"},
+    "workers.tasks.webhook_recovery.*":  {"queue": "webhook_recovery_queue"},
 }
 
 # ── Celery configuration ───────────────────────────────────────────────────────

@@ -236,15 +236,36 @@ async def _handle_event(
         )
         if session is not None:
             try:
+                # Store the already-extracted per-comment fields, matching
+                # the live-path EventBus payload shape below — NOT
+                # raw_payload (the full multi-event webhook body). The
+                # recovery worker's _REQUIRED_KEYS check
+                # (workers/tasks/webhook_recovery.py:230) requires top-level
+                # message_id/sender_platform_id/thread_id/content; the raw
+                # LinkedIn body has none of these at its top level (they're
+                # nested under events[]/payload), so rows written that way
+                # were discarded as "legacy" and never delivered
+                # (docs/audit/2026-Q3-audit.md, Flow 6, issue #6).
+                normalized_payload = {
+                    "org_id": org_id,
+                    "platform": _PLATFORM,
+                    "message_id": message_id,
+                    "sender_platform_id": sender_id,
+                    "sender_name": None,
+                    "thread_id": thread_id,
+                    "content": content,
+                    "message_type": "comment",
+                    "received_at": datetime.now(UTC).isoformat(),
+                }
                 await session.execute(
                     text(
                         "INSERT INTO webhook_buffer (org_id, platform, raw_payload) "
-                        "VALUES (:org_id::uuid, :platform, :payload::jsonb)"
+                        "VALUES (CAST(:org_id AS uuid), :platform, CAST(:payload AS jsonb))"
                     ),
                     {
                         "org_id": org_id,
                         "platform": _PLATFORM,
-                        "payload": json.dumps(raw_payload),
+                        "payload": json.dumps(normalized_payload),
                     },
                 )
                 await session.commit()

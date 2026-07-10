@@ -40,17 +40,19 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Add the unique constraint NOT VALID first to avoid a full-table scan lock,
-    # then validate it to materialise the guarantee without blocking concurrent DML.
+    # Remove duplicate rows, keeping the earliest created per (message_id, model_version, text).
+    op.execute("""
+        DELETE FROM ai_suggestions
+        WHERE id NOT IN (
+            SELECT DISTINCT ON (message_id, model_version, text) id
+            FROM ai_suggestions
+            ORDER BY message_id, model_version, text, created_at ASC
+        )
+    """)
     op.execute("""
         ALTER TABLE ai_suggestions
         ADD CONSTRAINT uq_ai_suggestions_message_model_text
         UNIQUE (message_id, model_version, text)
-        NOT VALID
-    """)
-    op.execute("""
-        ALTER TABLE ai_suggestions
-        VALIDATE CONSTRAINT uq_ai_suggestions_message_model_text
     """)
 
 

@@ -105,6 +105,14 @@ class InboxMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         index=True,
     )
 
+    # ── Outbound delivery tracking ────────────────────────────────────────────
+    post_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("posts.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Set on outbound copies only — the posts row tracking actual delivery status.",
+    )
+
     # ── Assignment ───────────────────────────────────────────────────────────
     assigned_to: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),

@@ -1,12 +1,16 @@
 """social-webhook — FastAPI application factory.
 
 Startup order (inside lifespan):
-  1. configure_tracing()   → sets global OTel TracerProvider
-  2. configure_logging()   → structlog JSON pipeline
-  3. Redis pool            → aioredis pool stored on app.state.redis
-  4. EventBus              → Redis Streams bus stored on app.state.event_bus
-  5. HMAC secret           → cached on app.state.instagram_app_secret
-  6. meta router           → POST /webhooks/meta
+  1. configure_tracing()        → sets global OTel TracerProvider
+  2. configure_logging()        → structlog JSON pipeline
+  3. Redis pool                 → aioredis pool stored on app.state.redis
+  4. EventBus                   → Redis Streams bus stored on app.state.event_bus
+  5. HMAC secrets               → cached on app.state.instagram_app_secret /
+                                   meta_webhook_verify_token / telegram_webhook_secret
+  6. BYPASSRLS check            → refuses to start in production if the connecting
+                                   role cannot bypass FORCE ROW LEVEL SECURITY
+  7. Routers                    → /webhooks/meta, /webhooks/instagram,
+                                   /webhooks/telegram, /webhooks/linkedin
 
 Resilience notes
 ────────────────
@@ -22,21 +26,26 @@ Phase 2 notes
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI
 from prometheus_client import make_asgi_app
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from services.social_webhook.routers import linkedin, meta, telegram
+from services.social_webhook.routers import instagram, linkedin, meta, telegram
 from services.social_webhook.settings import Settings
 from shared.core.eventbus.factory import close_event_bus, get_event_bus
+from shared.db.rls import assert_bypassrls
 from shared.middleware.rate_limit import RateLimitMiddleware
 from shared.middleware.security_headers import SecurityHeadersMiddleware
 from shared.observability.logging import configure_logging
 from shared.observability.metrics import PrometheusMiddleware
 from shared.observability.tracing import TraceIdMiddleware, configure_tracing
+
+logger = logging.getLogger(__name__)
 
 settings = Settings()  # type: ignore[call-arg]
 
@@ -74,10 +83,48 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Cache HMAC secret at startup — never fetch per request.
     # Phase 2: load from SecretProvider. For now, use settings.
     app.state.instagram_app_secret = settings.instagram_app_secret
+    app.state.facebook_app_secret = settings.facebook_app_secret or settings.instagram_app_secret
+    app.state.meta_webhook_verify_token = settings.meta_webhook_verify_token
     app.state.telegram_webhook_secret = settings.telegram_webhook_secret
     app.state.linkedin_webhook_secret = settings.linkedin_webhook_secret
 
     app.state.settings = settings
+
+    # ── Persistent DB factory (org_id resolution + webhook buffer) ───────────
+    # Stored on app.state so request handlers can look up org_id from
+    # connected_accounts.platform_user_id and fall back to webhook_buffer on
+    # Redis outage.  Pool of 2 is enough — lookups are fast key-value reads.
+    _db_engine = create_async_engine(
+        settings.database_url,
+        pool_size=2,
+        max_overflow=0,
+        connect_args={"statement_cache_size": 0, "prepared_statement_cache_size": 0},
+    )
+    _db_factory = async_sessionmaker(_db_engine, expire_on_commit=False)
+    app.state.db_factory = _db_factory
+    app.state.db_engine = _db_engine
+
+    # ── BYPASSRLS startup check ───────────────────────────────────────────────
+    # The webhook service must be able to SELECT connected_accounts cross-tenant
+    # (_resolve_org_id) and INSERT into webhook_buffer.  Both tables have FORCE
+    # ROW LEVEL SECURITY, so the connecting role needs BYPASSRLS (migration 018).
+    # If the DB is unreachable at startup we log a warning — the hot Redis path
+    # still works without DB.
+    try:
+        async with _db_factory() as _check_session:
+            await assert_bypassrls(
+                _check_session,
+                "social-webhook",
+                environment=settings.environment,
+            )
+    except RuntimeError:
+        raise  # production with missing BYPASSRLS — refuse to start
+    except Exception as _exc:
+        logger.warning(
+            "social-webhook: bypassrls startup check skipped "
+            "(DB unreachable at startup) error=%s",
+            type(_exc).__name__,
+        )
 
     # ── Yield to application ──────────────────────────────────────────────────
     yield
@@ -99,6 +146,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     try:
         await redis_client.aclose()
+    except Exception:
+        pass
+
+    try:
+        await _db_engine.dispose()
     except Exception:
         pass
 
@@ -131,6 +183,7 @@ def create_app() -> FastAPI:
     app.add_middleware(TraceIdMiddleware)
 
     app.include_router(meta.router, prefix="/webhooks")
+    app.include_router(instagram.router, prefix="/webhooks")
     app.include_router(telegram.router, prefix="/webhooks")
     app.include_router(linkedin.router, prefix="/webhooks")
 

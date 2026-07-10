@@ -62,6 +62,13 @@ class MessageOut(BaseModel):
     direction: str   # "inbound" | "outbound"
     metadata: dict | None = None
 
+    # Outbound-only: mirrors the linked posts row (see migration 027) so the
+    # UI can show whether a sent reply actually delivered. NULL for inbound
+    # messages, and for outbound ones sent before this field existed.
+    delivery_status: str | None = None   # scheduled | publishing | published | failed | cancelled
+    platform_post_id: str | None = None
+    delivery_error: str | None = None
+
 
 class ConversationMessagesResponse(BaseModel):
     messages: list[MessageOut]
@@ -136,6 +143,7 @@ async def list_conversation_messages(
     """Return all messages for a single conversation, oldest first."""
     from services.social_api.models.conversation_model import Conversation  # noqa: PLC0415
     from services.social_api.models.inbox_model import InboxMessage  # noqa: PLC0415
+    from services.social_api.models.post_model import Post  # noqa: PLC0415
 
     # Verify the conversation belongs to this org (RLS + explicit check).
     conv = (await session.execute(
@@ -148,8 +156,11 @@ async def list_conversation_messages(
         from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    # Outer join to the linked post (outbound messages only) so the response
+    # can carry live delivery status without a second round-trip per message.
     stmt = (
-        select(InboxMessage)
+        select(InboxMessage, Post)
+        .outerjoin(Post, InboxMessage.post_id == Post.id)
         .where(InboxMessage.conversation_id == conversation_id)
         .order_by(InboxMessage.created_at.asc())
     )
@@ -157,12 +168,12 @@ async def list_conversation_messages(
         stmt = stmt.where(InboxMessage.created_at < datetime.fromisoformat(before))
     stmt = stmt.limit(limit + 1)
 
-    rows = list((await session.execute(stmt)).scalars().all())
+    rows = list((await session.execute(stmt)).all())
 
     next_cursor: str | None = None
     if len(rows) > limit:
-        extra = rows.pop()
-        next_cursor = extra.created_at.isoformat()
+        extra_msg, _extra_post = rows.pop()
+        next_cursor = extra_msg.created_at.isoformat()
 
     messages = [
         MessageOut(
@@ -179,8 +190,13 @@ async def list_conversation_messages(
                 else "inbound"
             ),
             metadata=r.metadata_,
+            delivery_status=(
+                post.status.value if post is not None and hasattr(post.status, "value") else post.status
+            ) if post is not None else None,
+            platform_post_id=post.platform_post_id if post is not None else None,
+            delivery_error=post.last_error if post is not None else None,
         )
-        for r in rows
+        for r, post in rows
     ]
 
     return ConversationMessagesResponse(messages=messages, next_cursor=next_cursor)

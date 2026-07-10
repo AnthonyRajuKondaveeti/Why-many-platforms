@@ -29,7 +29,7 @@ _MAX_STREAM_KEYS = 500
 
 # Re-scan interval in seconds. New orgs whose streams were created after the
 # consumer started will be picked up on the next rescan tick.
-_RESCAN_INTERVAL = 5
+_RESCAN_INTERVAL = 1
 
 
 async def _scan_topic_keys(redis_client: aioredis.Redis, topic: str) -> list[str]:

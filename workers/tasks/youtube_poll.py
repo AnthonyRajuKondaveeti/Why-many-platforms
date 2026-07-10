@@ -90,17 +90,35 @@ async def _poll_async() -> dict:
     total_skipped = 0
 
     try:
+        # Cross-tenant enumeration via `tenants` (no RLS; pycore_app has a
+        # SELECT grant on it per migration 022), then a per-org query with RLS
+        # context explicitly set. connected_accounts has FORCE ROW LEVEL
+        # SECURITY and the pycore_app role (which this worker connects as) has
+        # no BYPASSRLS grant — a query with no app.current_org_id set matches
+        # zero rows for every org, so this task previously polled nothing at
+        # all (see docs/audit/2026-Q3-audit.md, Flow 5).
         async with get_async_session() as session:
-            result = await session.execute(
-                text(
-                    "SELECT id, org_id, platform_user_id, platform_username, "
-                    "       access_token_enc, refresh_token_enc, expires_at "
-                    "FROM connected_accounts "
-                    "WHERE platform = 'youtube' "
-                    "  AND is_active = TRUE"
-                )
+            org_result = await session.execute(
+                text("SELECT id FROM tenants WHERE is_active = TRUE")
             )
-            accounts = result.fetchall()
+            org_ids = [row[0] for row in org_result.fetchall()]
+
+        accounts = []
+        for org_id in org_ids:
+            async with get_async_session() as session:
+                await set_rls_context(session, org_id)
+                result = await session.execute(
+                    text(
+                        "SELECT id, org_id, platform_user_id, platform_username, "
+                        "       access_token_enc, refresh_token_enc, expires_at "
+                        "FROM connected_accounts "
+                        "WHERE org_id = :org_id "
+                        "  AND platform = 'youtube' "
+                        "  AND is_active = TRUE"
+                    ),
+                    {"org_id": str(org_id)},
+                )
+                accounts.extend(result.fetchall())
 
         for row in accounts:
             account_id, org_id, channel_id, channel_name, token_enc, refresh_enc, expires_at = row
@@ -124,9 +142,23 @@ async def _poll_async() -> dict:
                     if raw_refresh and raw_refresh != "__no_refresh_token__":
                         refresh_result = await connector.refresh_token(raw_refresh)
                         if refresh_result.success and refresh_result.data:
-                            access_token = refresh_result.data.access_token
-                except Exception:
-                    pass
+                            new_pair = refresh_result.data
+                            access_token = new_pair.access_token
+                            from shared.security.token_encryption import encrypt_token  # noqa: PLC0415
+                            new_enc = await encrypt_token(new_pair.access_token, secret_provider)
+                            async with get_async_session() as upd_session:
+                                await set_rls_context(upd_session, org_id)
+                                await upd_session.execute(
+                                    text(
+                                        "UPDATE connected_accounts "
+                                        "SET access_token_enc = :enc, expires_at = :exp "
+                                        "WHERE id = :aid"
+                                    ),
+                                    {"enc": new_enc, "exp": new_pair.expires_at, "aid": account_id},
+                                )
+                                await upd_session.commit()
+                except Exception as exc:
+                    logger.warning("youtube_poll: inline token refresh failed account_id=%s error=%s", account_id, type(exc).__name__)
 
             result = await connector.fetch_comment_threads(
                 channel_id=channel_id,
@@ -199,12 +231,11 @@ async def _upsert_comment(org_id: object, channel_id: str, comment: dict) -> tup
                    last_message_at, last_message_body, last_message_direction, unread_count)
                 VALUES
                   (gen_random_uuid(), CAST(:oid AS UUID), 'youtube', :sid, :sname,
-                   now(), :body, 'inbound', 1)
+                   now(), :body, 'inbound', 0)
                 ON CONFLICT (org_id, platform, contact_platform_id) DO UPDATE SET
                   last_message_at         = EXCLUDED.last_message_at,
                   last_message_body       = EXCLUDED.last_message_body,
                   last_message_direction  = 'inbound',
-                  unread_count            = conversations.unread_count + 1,
                   updated_at              = now()
                 RETURNING id
             """),
@@ -245,6 +276,11 @@ async def _upsert_comment(org_id: object, channel_id: str, comment: dict) -> tup
             },
         )
         new_row = insert_result.fetchone()
+        if new_row is not None:
+            await session.execute(
+                text("UPDATE conversations SET unread_count = unread_count + 1, updated_at = now() WHERE id = CAST(:cid AS UUID)"),
+                {"cid": conv_id},
+            )
         await session.commit()
 
     return (new_row[0], new_row[1]) if new_row is not None else None

@@ -100,20 +100,36 @@ async def _poll_async() -> dict:
     total_skipped = 0
 
     try:
-        # Read all active LinkedIn org-page accounts across all tenants.
+        # Cross-tenant enumeration via `tenants` (no RLS; pycore_app has a
+        # SELECT grant on it per migration 022), then a per-org query with RLS
+        # context explicitly set. connected_accounts has FORCE ROW LEVEL
+        # SECURITY and the pycore_app role (which this worker connects as) has
+        # no BYPASSRLS grant — a query with no app.current_org_id set matches
+        # zero rows for every org, so this task previously polled nothing at
+        # all (see docs/audit/2026-Q3-audit.md, Flow 5).
         async with get_async_session() as session:
-            result = await session.execute(
-                text(
-                    "SELECT id, org_id, platform_user_id, platform_username, "
-                    "       access_token_enc, refresh_token_enc, expires_at, scopes "
-                    "FROM connected_accounts "
-                    "WHERE platform = 'linkedin' "
-                    "  AND is_active = TRUE "
-                    "  AND platform_user_id LIKE :prefix",
-                ),
-                {"prefix": f"{_ORG_URN_PREFIX}%"},
+            org_result = await session.execute(
+                text("SELECT id FROM tenants WHERE is_active = TRUE")
             )
-            accounts = result.fetchall()
+            org_ids = [row[0] for row in org_result.fetchall()]
+
+        accounts = []
+        for org_id in org_ids:
+            async with get_async_session() as session:
+                await set_rls_context(session, org_id)
+                result = await session.execute(
+                    text(
+                        "SELECT id, org_id, platform_user_id, platform_username, "
+                        "       access_token_enc, refresh_token_enc, expires_at, scopes "
+                        "FROM connected_accounts "
+                        "WHERE org_id = :org_id "
+                        "  AND platform = 'linkedin' "
+                        "  AND is_active = TRUE "
+                        "  AND platform_user_id LIKE :prefix",
+                    ),
+                    {"org_id": str(org_id), "prefix": f"{_ORG_URN_PREFIX}%"},
+                )
+                accounts.extend(result.fetchall())
 
         for row in accounts:
             account_id, org_id, org_urn, org_name, token_enc, _, expires_at, scopes = row
@@ -232,12 +248,11 @@ async def _upsert_comment(
                    last_message_at, last_message_body, last_message_direction, unread_count)
                 VALUES
                   (gen_random_uuid(), CAST(:oid AS UUID), 'linkedin', :sid, :sname,
-                   now(), :body, 'inbound', 1)
+                   now(), :body, 'inbound', 0)
                 ON CONFLICT (org_id, platform, contact_platform_id) DO UPDATE SET
                   last_message_at         = EXCLUDED.last_message_at,
                   last_message_body       = EXCLUDED.last_message_body,
                   last_message_direction  = 'inbound',
-                  unread_count            = conversations.unread_count + 1,
                   updated_at              = now()
                 RETURNING id
             """),
@@ -258,7 +273,7 @@ async def _upsert_comment(
                 VALUES
                   (:org_id, 'linkedin', 'comment', 'unread', :cid,
                    :sender_id, :sender_name, :body,
-                   CAST(:conv_id AS UUID), :meta::jsonb)
+                   CAST(:conv_id AS UUID), CAST(:meta AS jsonb))
                 ON CONFLICT DO NOTHING
                 RETURNING id, created_at
             """),
@@ -277,6 +292,11 @@ async def _upsert_comment(
             },
         )
         new_row = insert_result.fetchone()
+        if new_row is not None:
+            await session.execute(
+                text("UPDATE conversations SET unread_count = unread_count + 1, updated_at = now() WHERE id = CAST(:cid AS UUID)"),
+                {"cid": conv_id},
+            )
         await session.commit()
 
     return (new_row[0], new_row[1]) if new_row is not None else None

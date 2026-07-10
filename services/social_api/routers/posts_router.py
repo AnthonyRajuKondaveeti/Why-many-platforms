@@ -2,7 +2,7 @@
 
 Endpoints
 ─────────
-  POST   /social/posts              Create a post (draft or immediately scheduled).
+  POST   /social/posts              Create a post (always status=scheduled).
   PATCH  /social/posts/{id}         Edit content / schedule while mutable.
   DELETE /social/posts/{id}         Cancel a post (sets status=cancelled).
   GET    /social/posts              List posts with optional filters.
@@ -14,11 +14,18 @@ OWNER and ADMIN carry this permission; AGENT and ANALYST do not.
 
 State machine (enforced in post_service)
 ────────────────────────────────────────
-  DRAFT → SCHEDULED → PUBLISHING → PUBLISHED
-                               ↘ FAILED
-  DRAFT | SCHEDULED → CANCELLED
+  SCHEDULED → PUBLISHING → PUBLISHED
+                       ↘ FAILED
+  SCHEDULED → CANCELLED
 
-PATCH and DELETE are rejected with HTTP 409 once status leaves {DRAFT, SCHEDULED}.
+Every post is created directly in SCHEDULED — there is no DRAFT intermediate,
+because nothing ever promotes a DRAFT row (the Celery beat only queries
+status='scheduled'). A future scheduled_for just means the beat won't pick
+the row up until it's due.
+
+PATCH and DELETE are rejected with HTTP 409 once status leaves {DRAFT, SCHEDULED}
+(DRAFT is still accepted defensively for rows created outside this API, e.g.
+via the posts table's column default).
 
 Idempotency / double-publish guard
 ───────────────────────────────────
@@ -131,10 +138,11 @@ async def create_post(
     claims: JWTClaims = Depends(require_permission(Permission.SCHEDULE_POST)),
     session: AsyncSession = Depends(get_authed_session),
 ) -> PostResponse:
-    """Create a post.
+    """Create a post. Always created as status=scheduled.
 
-    - ``scheduled_for`` absent or null → status=scheduled (publish immediately).
-    - ``scheduled_for`` set            → status=draft (Celery beat queues it at that time).
+    - ``scheduled_for`` absent or null → stamped to now() (publish immediately).
+    - ``scheduled_for`` set            → stored as-is; the Celery beat queues it
+      once that time is due.
     """
     post = await post_service.create_post(
         session=session,
@@ -162,9 +170,11 @@ async def update_post(
     """Edit content or schedule while status is draft or scheduled.
 
     Only fields present in the request body are updated.  Sending
-    ``{"scheduled_for": null}`` clears the scheduled time and moves the post
-    to status=scheduled (immediate queue).  Omitting ``scheduled_for``
-    entirely leaves both the time and status unchanged.
+    ``{"scheduled_for": null}`` clears the scheduled time, stamps it to now(),
+    and (re)sets status=scheduled (immediate queue).  Sending a concrete
+    ``scheduled_for`` keeps/moves the post to status=scheduled for that future
+    time.  Omitting ``scheduled_for`` entirely leaves both the time and status
+    unchanged.
 
     Returns HTTP 409 if the post has already entered publishing or beyond.
     """

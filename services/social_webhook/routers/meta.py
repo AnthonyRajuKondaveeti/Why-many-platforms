@@ -53,7 +53,11 @@ def _get_fallback_session_factory(database_url: str) -> async_sessionmaker[Async
     """Return (creating on first call) the async session factory for fallback writes."""
     global _fallback_engine, _fallback_session_factory
     if _fallback_session_factory is None:
-        _fallback_engine = create_async_engine(database_url, pool_pre_ping=True)
+        _fallback_engine = create_async_engine(
+            database_url,
+            pool_pre_ping=False,
+            connect_args={"statement_cache_size": 0, "prepared_statement_cache_size": 0},
+        )
         _fallback_session_factory = async_sessionmaker(
             _fallback_engine, expire_on_commit=False
         )
@@ -91,7 +95,7 @@ async def _write_to_buffer(
     await session.execute(
         text(
             "INSERT INTO webhook_buffer (org_id, platform, raw_payload) "
-            "VALUES (:org_id::uuid, :platform, :payload::jsonb)"
+            "VALUES (CAST(:org_id AS uuid), :platform, CAST(:payload AS jsonb))"
         ),
         {"org_id": org_id, "platform": platform, "payload": json.dumps(raw_payload)},
     )
@@ -175,7 +179,11 @@ async def receive_meta_webhook(
 
     # ── 2. HMAC validation ────────────────────────────────────────────────────
     signature_header: str = request.headers.get("X-Hub-Signature-256", "")
-    secret: str = request.app.state.instagram_app_secret
+    secret: str = (
+        request.app.state.facebook_app_secret
+        if platform == "facebook"
+        else request.app.state.instagram_app_secret
+    )
 
     if not validate_signature(raw_body, signature_header, secret):
         logger.warning(
@@ -385,7 +393,28 @@ async def _handle_message(
         )
         if session is not None:
             try:
-                await _write_to_buffer(session, platform, raw_payload, org_id)
+                # Store the already-extracted per-message fields so the recovery
+                # worker can re-publish without re-parsing the full webhook body.
+                # Storing raw_payload (the entire webhook JSON) here was the root
+                # cause of the recovery TypeError: process_inbox_message requires
+                # thread_id, sender_platform_id, content, etc. which are not
+                # present at the top level of the Meta webhook body.
+                await _write_to_buffer(
+                    session,
+                    platform,
+                    {
+                        "org_id": org_id,
+                        "platform": platform,
+                        "message_id": message_id,
+                        "sender_platform_id": sender_id,
+                        "sender_name": sender_name,
+                        "thread_id": thread_id,
+                        "content": content,
+                        "message_type": message_type,
+                        "received_at": datetime.now(UTC).isoformat(),
+                    },
+                    org_id,
+                )
             except Exception as buf_exc:
                 logger.error(
                     "meta_webhook: webhook_buffer write failed platform=%s error=%s",
@@ -458,6 +487,15 @@ async def _resolve_org_id(
     The previous fallback (SELECT … LIMIT 1 with no WHERE on platform_user_id)
     was removed because it silently routed messages to the wrong org in any
     multi-tenant deployment.
+
+    BYPASSRLS requirement
+    ─────────────────────
+    connected_accounts has FORCE ROW LEVEL SECURITY.  This function queries
+    it cross-tenant (no app.current_org_id context — that's what we're
+    resolving), so the connecting role MUST carry the BYPASSRLS attribute.
+    Migration 018 grants BYPASSRLS to pycore_webhook (production) and pycore
+    (development).  The startup assertion in main.py lifespan checks this and
+    refuses to start in production if BYPASSRLS is absent.
     """
     if session is None:
         return None

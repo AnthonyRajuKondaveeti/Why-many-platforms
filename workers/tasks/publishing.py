@@ -2,18 +2,41 @@
 
 Queue: publishing_queue  (concurrency=4, prefetch=1)
 
-Two tasks live here:
+Three tasks live here:
 
 schedule_due_posts  (beat, every 30 s)
     Scans all tenants for posts where status='scheduled' AND
-    scheduled_for <= NOW(), then dispatches one publish_post task per post.
-    Uses FOR UPDATE SKIP LOCKED so concurrent beat instances (if any) never
-    dispatch the same post twice.
+    scheduled_for IS NOT NULL AND scheduled_for <= NOW(), then dispatches
+    one publish_post task per post.  Uses FOR UPDATE SKIP LOCKED so
+    concurrent beat instances (if any) never dispatch the same post twice.
+    Posts with status='scheduled' AND scheduled_for IS NULL are a data
+    anomaly (the column is NULL only for draft/immediate posts per the Post
+    model comment); a CHECK constraint (migration 021) prevents new violations
+    and backfills any existing ones to NOW().
 
 publish_post  (worker)
     The single execution path for all outbound publishing — original posts
     and agent replies.  Dispatched either by the beat (scheduled posts) or
     directly by the inbox reply endpoint (immediate replies).
+
+recover_stuck_publishing_posts  (beat, every 5 min)
+    Sweeps for posts stuck in status='publishing' longer than
+    STUCK_PUBLISHING_THRESHOLD_SECONDS (default: 2 × _LOCK_TTL_SECONDS = 10 min).
+    A post gets stuck when the worker is SIGKILL'd after setting PUBLISHING but
+    before writing PUBLISHED/FAILED.  The Redis NX lock prevents a re-queued task
+    from re-entering, and the beat skips non-SCHEDULED posts — so without this
+    sweep the post is stranded forever.
+
+    Guard: before resetting, the sweep confirms the Redis lock is gone.  If the
+    lock is still held the worker is alive but slow — leave it alone.
+
+    Risk: a crash in the window between a successful platform API call and the
+    PUBLISHED DB write means the recovery sweep re-queues a post that was already
+    published.  The Redis NX lock (still within 300 s) prevents an immediate
+    double-publish; after the lock expires the beat dispatches a new publish
+    attempt.  Most platforms reject duplicate content with an error that becomes a
+    permanent failure, but operators should monitor for this via post.failed events
+    with error_code='duplicate_content'.
 
 Double-publish guard  (three layers)
 ────────────────────
@@ -65,7 +88,7 @@ from uuid import UUID
 import asyncio
 
 import redis.asyncio as aioredis
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import select, text, update
 
 from shared.db.enums import PostStatus, PostType
 from shared.db.rls import set_rls_context
@@ -81,6 +104,13 @@ logger = logging.getLogger(__name__)
 _LIMIT_PER_TICK = 50          # Max posts dispatched per beat tick
 _LOCK_TTL_SECONDS = 300       # Redis lock TTL (EX); crash-safe upper bound
 _RETRY_BACKOFFS = (60, 300, 1800)   # Seconds: 1 min, 5 min, 30 min
+
+# Minimum age before a PUBLISHING post is considered stuck.
+# Default = 2× the lock TTL so we're certain the Redis lock has expired.
+# Raise this if platform API calls routinely take > 5 min (slow media uploads).
+_STUCK_PUBLISHING_THRESHOLD_SECONDS = int(
+    os.environ.get("STUCK_PUBLISHING_THRESHOLD_SECONDS", str(_LOCK_TTL_SECONDS * 2))
+)
 
 # ── One-time DB init (per process, idempotent) ────────────────────────────────
 
@@ -137,10 +167,10 @@ async def _schedule_due_posts_async() -> dict:
                 select(Post.id)
                 .where(
                     Post.status == PostStatus.SCHEDULED.value,
-                    or_(
-                        Post.scheduled_for <= now,
-                        Post.scheduled_for.is_(None),
-                    ),
+                    Post.scheduled_for <= now,
+                    # NULL scheduled_for with status='scheduled' is a data
+                    # anomaly; migration 021 backfills and adds a CHECK
+                    # constraint to prevent new violations.
                 )
                 .order_by(Post.scheduled_for.asc())
                 .limit(_LIMIT_PER_TICK)
@@ -161,6 +191,130 @@ async def _schedule_due_posts_async() -> dict:
         dispatched, len(org_ids), now.isoformat(),
     )
     return {"dispatched": dispatched, "org_count": len(org_ids)}
+
+
+# ── Beat task: recover_stuck_publishing_posts ─────────────────────────────────
+
+@celery_app.task(
+    bind=True,
+    base=CeleryBaseTask,
+    name="workers.tasks.publishing.recover_stuck_publishing_posts",
+    queue="publishing_queue",
+    max_retries=0,
+    ignore_result=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def recover_stuck_publishing_posts(self: CeleryBaseTask) -> dict:  # type: ignore[override]
+    """Beat: reset PUBLISHING posts that have been stuck longer than the threshold.
+
+    Runs every 5 minutes.  For each org, finds posts where:
+      - status = 'publishing'
+      - published_at IS NULL   (not already completed out-of-band)
+      - updated_at < NOW() - STUCK_PUBLISHING_THRESHOLD_SECONDS
+
+    Before resetting, checks that the Redis lock is gone.  If the lock is
+    present the worker is alive (just slow) — leave it alone.
+
+    See module docstring for the double-publish risk during the crash-between-
+    API-call-and-PUBLISHED-write window.
+    """
+    return run_async(_async_recover_stuck_publishing())
+
+
+async def _async_recover_stuck_publishing() -> dict:
+    _init_db()
+    threshold = timedelta(seconds=_STUCK_PUBLISHING_THRESHOLD_SECONDS)
+    cutoff = datetime.now(UTC) - threshold
+    recovered = 0
+    skipped_locked = 0
+
+    redis = aioredis.from_url(_redis_url(), decode_responses=False)
+    try:
+        # tenants has no RLS — readable without org_id context.
+        async with get_async_session() as session:
+            result = await session.execute(
+                text("SELECT id FROM tenants WHERE is_active = TRUE")
+            )
+            org_ids: list[UUID] = [row[0] for row in result.fetchall()]
+
+        for org_id in org_ids:
+            from services.social_api.models.post_model import Post  # noqa: PLC0415
+
+            async with get_async_session() as session:
+                await set_rls_context(session, org_id)
+
+                result = await session.execute(
+                    select(Post.id)
+                    .where(
+                        Post.status == PostStatus.PUBLISHING.value,
+                        Post.published_at.is_(None),
+                        Post.updated_at < cutoff,
+                    )
+                    # SKIP LOCKED: don't block behind an active publish_post session
+                    # that is currently updating the same row.
+                    .with_for_update(skip_locked=True)
+                )
+                stuck_ids = list(result.scalars().all())
+
+            for post_id in stuck_ids:
+                lock_key = f"lock:publish:{post_id}".encode()
+                if await redis.exists(lock_key):
+                    # The Redis lock is held — worker is alive, just slow.
+                    # Do not reset; check again on the next recovery sweep.
+                    logger.info(
+                        "recover_stuck_publishing: lock still held — skipping. "
+                        "post_id=%s org_id=%s",
+                        post_id, org_id,
+                    )
+                    skipped_locked += 1
+                    continue
+
+                # Lock is gone. Reset to SCHEDULED so the beat re-dispatches.
+                # WHERE clause re-checks status and published_at to guard against
+                # a race where publish_post finished between our SELECT and this UPDATE.
+                async with get_async_session() as session:
+                    await set_rls_context(session, org_id)
+                    await session.execute(
+                        update(Post)
+                        .where(
+                            Post.id == post_id,
+                            Post.status == PostStatus.PUBLISHING.value,
+                            Post.published_at.is_(None),
+                        )
+                        .values(
+                            status=PostStatus.SCHEDULED.value,
+                            scheduled_for=datetime.now(UTC),
+                            last_error="recovered_from_stuck_publishing",
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
+                    await session.commit()
+
+                logger.warning(
+                    "recover_stuck_publishing: reset post to SCHEDULED. "
+                    "post_id=%s org_id=%s stuck_since≈%s threshold=%ds",
+                    post_id, org_id, cutoff.isoformat(),
+                    _STUCK_PUBLISHING_THRESHOLD_SECONDS,
+                )
+                recovered += 1
+    finally:
+        await redis.aclose()
+
+    if recovered:
+        logger.warning(
+            "recover_stuck_publishing: recovered=%d skipped_locked=%d "
+            "threshold=%ds",
+            recovered, skipped_locked, _STUCK_PUBLISHING_THRESHOLD_SECONDS,
+        )
+    else:
+        logger.debug(
+            "recover_stuck_publishing: no stuck posts found. "
+            "skipped_locked=%d threshold=%ds",
+            skipped_locked, _STUCK_PUBLISHING_THRESHOLD_SECONDS,
+        )
+
+    return {"recovered": recovered, "skipped_locked": skipped_locked}
 
 
 # ── Worker task: publish_post ─────────────────────────────────────────────────
@@ -330,10 +484,18 @@ async def _publish_post_async(
                 }
 
             # ── Point of no return ────────────────────────────────────────────
+            # updated_at is set explicitly because core UPDATE() constructs
+            # bypass SQLAlchemy's ORM-level onupdate hook.  The recovery sweep
+            # in recover_stuck_publishing_posts relies on updated_at being
+            # accurate to identify posts that have been stuck in PUBLISHING
+            # longer than STUCK_PUBLISHING_THRESHOLD_SECONDS.
             await session.execute(
                 update(Post)
                 .where(Post.id == UUID(post_id))
-                .values(status=PostStatus.PUBLISHING.value)
+                .values(
+                    status=PostStatus.PUBLISHING.value,
+                    updated_at=datetime.now(UTC),
+                )
             )
             snap = _snapshot(post, account)
             await session.commit()
@@ -657,6 +819,15 @@ def _get_connector(platform: str, secret_provider: object) -> object:
             client_id=os.environ.get("X_CLIENT_ID", ""),
             secret_provider=secret_provider,
         )
+    if platform == "linkedin":
+        from shared.connectors.linkedin import LinkedInConnector  # noqa: PLC0415
+        return LinkedInConnector(
+            client_id=os.environ.get("LINKEDIN_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+    if platform == "whatsapp":
+        from shared.connectors.whatsapp import WhatsAppConnector  # noqa: PLC0415
+        return WhatsAppConnector()
     raise ValueError(f"Unsupported platform: {platform!r}")
 
 

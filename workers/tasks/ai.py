@@ -138,6 +138,9 @@ _INTENT_SYSTEM_PROMPT = (
 
 _VALID_INTENT_LABELS: frozenset[str] = frozenset({"lead", "support", "spam", "other"})
 _LLM_INTENT_MODEL: str = os.environ.get("OPENAI_INTENT_MODEL", "gpt-4o-mini")
+# Shared with the budget estimate below so the two can never drift apart —
+# this is the actual max_tokens= passed to the intent classification call.
+_INTENT_MAX_TOKENS = 60
 
 
 async def classify_intent_llm(text: str) -> tuple[int, str]:
@@ -155,15 +158,16 @@ async def classify_intent_llm(text: str) -> tuple[int, str]:
             label: str = Field(pattern=r"^(lead|support|spam|other)$")
             score: int = Field(ge=0, le=100)
 
-        client = openai.AsyncOpenAI(timeout=10.0)
-        response = await client.chat.completions.create(
+        # Reuse the module-level singleton from openai_client to share connection pool.
+        from shared.ai.openai_client import _get_client as _get_openai_client  # noqa: PLC0415
+        response = await _get_openai_client().chat.completions.create(
             model=_LLM_INTENT_MODEL,
             messages=[
                 {"role": "system", "content": _INTENT_SYSTEM_PROMPT},
                 {"role": "user", "content": text},
             ],
             temperature=0,
-            max_tokens=60,
+            max_tokens=_INTENT_MAX_TOKENS,
             response_format={"type": "json_object"},
         )
         raw = response.choices[0].message.content or "{}"
@@ -208,6 +212,8 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
     org_uuid = uuid.UUID(org_id)
     msg_uuid = uuid.UUID(message_id)
 
+    t0 = time.monotonic()
+
     # ── 1. Fetch message ──────────────────────────────────────────────────────
     async with get_async_session() as session:
         await set_rls_context(session, org_id)
@@ -219,24 +225,173 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
         )
         message = result.scalar_one_or_none()
 
+    logger.info("ai.timing: db_fetch=%.3fs message_id=%s", time.monotonic() - t0, message_id)
+
     if message is None:
         logger.warning("ai: message not found org_id=%s message_id=%s", org_id, message_id)
         return {"status": "skipped", "reason": "message_not_found"}
 
     body: str = message.body or ""
 
-    # ── 2. Intent classification + RAG context building in parallel ───────────
-    # build_context receives the body already held in memory — no extra DB fetch.
-    (score, label), context = await asyncio.gather(
-        classify_intent_llm(body),
-        build_context(org_id, message_id, body),
+    # ── 2. Fast keyword spam check — eliminates obvious spam with no LLM cost ─
+    quick_score, quick_label = classify_intent(body)
+    if quick_label == "spam":
+        async with get_async_session() as session:
+            await set_rls_context(session, org_id)
+            await session.execute(
+                update(InboxMessage)
+                .where(InboxMessage.id == msg_uuid)
+                .values(status="read")
+            )
+        logger.info("ai: spam suppressed (keyword) message_id=%s", message_id)
+        return {"status": "spam_suppressed", "message_id": message_id}
+
+    # ── 3. Fire intent LLM in background — decoupled from reply generation ────
+    # build_context (embed + pgvector) and classify_intent_llm run concurrently.
+    # generate_replies starts as soon as context is ready, without waiting for
+    # the intent result. A slow or timing-out intent call no longer delays
+    # suggestions. Intent is awaited after suggestions are persisted.
+    t_context_start = time.monotonic()
+    intent_task: asyncio.Task = asyncio.create_task(classify_intent_llm(body))
+    try:
+        context = await asyncio.wait_for(build_context(org_id, message_id, body), timeout=12.0)
+    except asyncio.TimeoutError:
+        context = ""
+        logger.warning("ai: build_context timed out, proceeding without RAG context message_id=%s", message_id)
+    logger.info("ai.timing: build_context=%.3fs message_id=%s", time.monotonic() - t_context_start, message_id)
+
+    # ── 4. Budget check ───────────────────────────────────────────────────────
+    start = time.monotonic()
+
+    # Estimate must cover every OpenAI call this task makes, not just reply
+    # generation — it previously only estimated call 3 below, undercounting
+    # real spend by omitting calls 1 and 2 entirely (they still happen, and
+    # still cost money, regardless of what the budget tracker believes it's
+    # tracking). See docs/architecture/ai-suggestion-audit.md, concern (c).
+    #
+    #   1. Intent classification (classify_intent_llm): system prompt + body
+    #      in, up to _INTENT_MAX_TOKENS out. Dispatched just above, in
+    #      parallel with build_context — by the time this estimate runs, the
+    #      call may already be in flight, but it still needs to be counted.
+    #   2. Embedding (embed_text, inside build_context): body in, no output
+    #      tokens (embeddings have no completion). Skipped on a cache hit,
+    #      but the estimate can't know that in advance, so it's counted
+    #      every time — safer to over-estimate here than under-estimate.
+    #   3. Reply generation (generate_replies): body + RAG context in; 300
+    #      is a typical (not max=500) output estimate, unchanged from before.
+    _intent_tokens = (len(_INTENT_SYSTEM_PROMPT) + len(body)) // 4 + _INTENT_MAX_TOKENS
+    _embedding_tokens = len(body) // 4
+    _reply_tokens = (len(body) + len(context)) // 4 + 300
+    estimated_tokens = _intent_tokens + _embedding_tokens + _reply_tokens
+    event_bus = _worker_event_bus()
+    budget_ok = await check_and_consume_budget(
+        org_id, estimated_tokens, redis_client=_worker_eb_redis
     )
+    if not budget_ok:
+        intent_task.cancel()
+        AI_BUDGET_EXHAUSTED_TOTAL.inc()
+        try:
+            await event_bus.publish(
+                TOPIC_AI_BUDGET_EXHAUSTED,
+                PycoreEvent(
+                    event_type=TOPIC_AI_BUDGET_EXHAUSTED,
+                    org_id=org_id,
+                    payload={
+                        "org_id": org_id,
+                        "message_id": message_id,
+                        "estimated_tokens": estimated_tokens,
+                    },
+                ),
+                partition_key=org_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "ai: budget_exhausted event publish failed org_id=%s error=%s",
+                org_id, type(exc).__name__,
+            )
+        logger.warning(
+            "ai: budget exhausted org_id=%s message_id=%s estimated=%d",
+            org_id, message_id, estimated_tokens,
+        )
+        return {"status": "budget_exhausted", "message_id": message_id}
+
+    # ── 5. Generate reply suggestions (not blocked by intent LLM) ────────────
+    t_llm_start = time.monotonic()
+    suggestion_texts = await generate_replies(body, context, org_uuid)
+    logger.info("ai.timing: generate_replies=%.3fs message_id=%s", time.monotonic() - t_llm_start, message_id)
+
+    if not suggestion_texts:
+        intent_task.cancel()
+        logger.warning(
+            "ai: empty suggestions (API unavailable) org_id=%s message_id=%s",
+            org_id, message_id,
+        )
+        return {"status": "api_unavailable", "message_id": message_id}
+
+    # ── 6. Persist suggestions ────────────────────────────────────────────────
+    _insert_sql = _sql_text("""
+        INSERT INTO ai_suggestions
+            (id, org_id, message_id, text, model_version, accepted)
+        VALUES (
+            CAST(:id AS UUID),
+            CAST(:org_id AS UUID),
+            CAST(:message_id AS UUID),
+            :suggestion_text,
+            :model_version,
+            NULL
+        )
+        ON CONFLICT (message_id, model_version, text) DO NOTHING
+    """)
+    suggestion_ids: list[str] = []
+    async with get_async_session() as session:
+        await set_rls_context(session, org_id)
+        for i, suggestion_text in enumerate(suggestion_texts):
+            sid = uuid.uuid5(uuid.NAMESPACE_URL, f"{message_id}:suggestion:{i}")
+            await session.execute(
+                _insert_sql,
+                {
+                    "id": str(sid),
+                    "org_id": org_id,
+                    "message_id": message_id,
+                    "suggestion_text": suggestion_text,
+                    "model_version": _REPLY_MODEL_VERSION,
+                },
+            )
+            suggestion_ids.append(str(sid))
+
+    logger.info(
+        "ai.timing: db_insert_suggestions=%.3fs count=%d message_id=%s",
+        time.monotonic() - start, len(suggestion_ids), message_id,
+    )
+
+    # ── 7. Collect intent result — should already be done by now ─────────────
+    # By the time embed + pgvector + generate_replies finishes (~2-4s), the
+    # intent LLM (~0.5-1s) has almost certainly resolved. A short timeout
+    # prevents a hung intent call from delaying event publishing.
+    try:
+        score, label = await asyncio.wait_for(intent_task, timeout=0.5)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        score, label = quick_score, quick_label
+        logger.warning(
+            "ai: intent_task timed out after suggestions, using keyword fallback "
+            "label=%s org_id=%s",
+            label, org_id,
+        )
+    except Exception as exc:
+        score, label = quick_score, quick_label
+        logger.warning(
+            "ai: intent_task failed, using keyword fallback error=%s org_id=%s",
+            type(exc).__name__, org_id,
+        )
+
     logger.info(
         "ai: classified org_id=%s message_id=%s label=%s score=%d",
         org_id, message_id, label, score,
     )
 
-    # ── 3. Spam → mark read and exit ─────────────────────────────────────────
+    # ── 8. LLM spam check — catches nuanced spam the keyword filter missed ────
+    # Suggestions are already persisted but not yet published, so suppressing
+    # here simply means the frontend never receives suggestion_ready events.
     if label == "spam":
         async with get_async_session() as session:
             await set_rls_context(session, org_id)
@@ -245,14 +400,32 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
                 .where(InboxMessage.id == msg_uuid)
                 .values(status="read")
             )
-        logger.info("ai: spam suppressed message_id=%s", message_id)
+        logger.info("ai: spam suppressed (llm) message_id=%s", message_id)
         return {"status": "spam_suppressed", "message_id": message_id}
 
-    # ── 4. Lead → insert leads row ────────────────────────────────────────────
+    # ── 9. Lead → insert leads row ────────────────────────────────────────────
     if label == "lead":
         new_lead_id: str | None = None
         async with get_async_session() as session:
             await set_rls_context(session, org_id)
+
+            # message.sender_name was captured back in step 1, before the
+            # embed/RAG/LLM latency above elapsed. Instagram/Facebook DMs carry
+            # no name at webhook time — workers/tasks/inbox.py dispatches a
+            # concurrent enrich_sender_name task (Graph API lookup) that writes
+            # the real name to inbox_messages.sender_name shortly after. By now
+            # enough time has usually passed for that to have landed, so
+            # re-read it fresh rather than insert with the stale None from
+            # step 1. leads is append-only (no UPDATE policy — see
+            # lead_model.py), so this is the only chance to get it right;
+            # unlike inbox_messages/conversations, a lead row can't be patched
+            # after the fact.
+            fresh_sender_name = (
+                await session.execute(
+                    select(InboxMessage.sender_name).where(InboxMessage.id == msg_uuid)
+                )
+            ).scalar_one_or_none()
+
             stmt = (
                 pg_insert(Lead)
                 .values(
@@ -260,19 +433,13 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
                     source_message_id=msg_uuid,
                     platform=message.platform,
                     sender_platform_id=message.sender_platform_id,
-                    name=message.sender_name,
+                    name=fresh_sender_name or message.sender_name,
                     intent_score=score,
                     intent_label=label,
                 )
-                .on_conflict_do_update(
-                    index_elements=["org_id", "platform", "sender_platform_id"],
-                    set_={
-                        "intent_score": pg_insert(Lead).excluded.intent_score,
-                        "intent_label": pg_insert(Lead).excluded.intent_label,
-                        "source_message_id": pg_insert(Lead).excluded.source_message_id,
-                        "name": pg_insert(Lead).excluded.name,
-                    },
-                    where=pg_insert(Lead).excluded.intent_score > Lead.intent_score,
+                .on_conflict_do_nothing(
+                    index_elements=["source_message_id"],
+                    index_where=Lead.source_message_id.isnot(None),
                 )
                 .returning(Lead.id)
             )
@@ -287,7 +454,6 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
 
         if new_lead_id is not None:
             try:
-                event_bus = _worker_event_bus()
                 await event_bus.publish(
                     TOPIC_LEAD_CREATED,
                     PycoreEvent(
@@ -320,90 +486,7 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
                     new_lead_id, type(exc).__name__,
                 )
 
-    # ── 5. Generate reply suggestions ─────────────────────────────────────────
-    start = time.monotonic()
-
-    estimated_tokens = (len(body) + len(context)) // 4 + 300
-    # _worker_event_bus() lazily initialises _worker_eb_redis on first call.
-    # Call it here so _worker_eb_redis is guaranteed non-None for the budget
-    # check regardless of whether step 4 (lead path) ran.
-    event_bus = _worker_event_bus()
-    budget_ok = await check_and_consume_budget(
-        org_id, estimated_tokens, redis_client=_worker_eb_redis
-    )
-    if not budget_ok:
-        AI_BUDGET_EXHAUSTED_TOTAL.inc()
-        try:
-            await event_bus.publish(
-                TOPIC_AI_BUDGET_EXHAUSTED,
-                PycoreEvent(
-                    event_type=TOPIC_AI_BUDGET_EXHAUSTED,
-                    org_id=org_id,
-                    payload={
-                        "org_id": org_id,
-                        "message_id": message_id,
-                        "estimated_tokens": estimated_tokens,
-                    },
-                ),
-                partition_key=org_id,
-            )
-        except Exception as exc:
-            logger.error(
-                "ai: budget_exhausted event publish failed org_id=%s error=%s",
-                org_id, type(exc).__name__,
-            )
-        logger.warning(
-            "ai: budget exhausted org_id=%s message_id=%s estimated=%d",
-            org_id, message_id, estimated_tokens,
-        )
-        return {"status": "budget_exhausted", "message_id": message_id}
-
-    suggestion_texts = await generate_replies(body, context, org_uuid)
-
-    if not suggestion_texts:
-        logger.warning(
-            "ai: empty suggestions (API unavailable) org_id=%s message_id=%s",
-            org_id, message_id,
-        )
-        return {"status": "api_unavailable", "message_id": message_id, "label": label, "score": score}
-
-    # ── 6. Persist suggestions ────────────────────────────────────────────────
-    _insert_sql = _sql_text("""
-        INSERT INTO ai_suggestions
-            (id, org_id, message_id, text, model_version, accepted)
-        VALUES (
-            CAST(:id AS UUID),
-            CAST(:org_id AS UUID),
-            CAST(:message_id AS UUID),
-            :suggestion_text,
-            :model_version,
-            NULL
-        )
-        ON CONFLICT (id) DO NOTHING
-    """)
-    suggestion_ids: list[str] = []
-    async with get_async_session() as session:
-        await set_rls_context(session, org_id)
-        for i, suggestion_text in enumerate(suggestion_texts):
-            sid = uuid.uuid5(uuid.NAMESPACE_URL, f"{message_id}:suggestion:{i}")
-            await session.execute(
-                _insert_sql,
-                {
-                    "id": str(sid),
-                    "org_id": org_id,
-                    "message_id": message_id,
-                    "suggestion_text": suggestion_text,
-                    "model_version": _REPLY_MODEL_VERSION,
-                },
-            )
-            suggestion_ids.append(str(sid))
-
-    logger.info(
-        "ai: suggestions stored count=%d org_id=%s message_id=%s",
-        len(suggestion_ids), org_id, message_id,
-    )
-
-    # ── 7. Publish suggestion ready events ────────────────────────────────────
+    # ── 10. Publish suggestion ready events ───────────────────────────────────
     try:
         for sid in suggestion_ids:
             await event_bus.publish(
@@ -426,6 +509,10 @@ async def _async_score_and_suggest(org_id: str, message_id: str) -> dict[str, An
         )
 
     AI_SUGGESTION_LATENCY.observe(time.monotonic() - start)
+    logger.info(
+        "ai.timing: total=%.3fs message_id=%s",
+        time.monotonic() - t0, message_id,
+    )
 
     return {
         "status": "processed",

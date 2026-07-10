@@ -111,6 +111,25 @@ async def receive_telegram_webhook(
     redis_client = request.app.state.redis
     event_bus = request.app.state.event_bus
 
+    # Normalized payload — built once and reused for both the live EventBus
+    # publish and the Redis-down webhook_buffer fallback, so the recovery
+    # worker's _REQUIRED_KEYS check (workers/tasks/webhook_recovery.py:230)
+    # never sees anything other than this pre-extracted shape. Previously the
+    # buffer fallback stored the raw Telegram `update` body instead, which
+    # lacks top-level message_id/sender_platform_id/thread_id/content keys —
+    # the recovery worker discarded every such row as "legacy" and never
+    # delivered it (docs/audit/2026-Q3-audit.md, Flow 6, issue #6).
+    normalized_payload = {
+        "org_id": org_id,
+        "platform": "telegram",
+        "message_id": f"{org_id}:{update_id}",
+        "sender_platform_id": sender_platform_id,
+        "sender_name": sender_name,
+        "thread_id": chat_id,
+        "content": text,
+        "received_at": received_at,
+    }
+
     # ── 3. Dedup on update_id (Redis SETNX) ──────────────────────────────────
     dedup_key = f"tg:dedup:{org_id}:{update_id}"
     try:
@@ -122,7 +141,7 @@ async def receive_telegram_webhook(
             "org_id=%s error=%s",
             org_id, type(exc).__name__,
         )
-        await _write_to_buffer(request, org_id, update)
+        await _write_to_buffer(request, org_id, normalized_payload)
         return Response(status_code=200)
 
     if already_seen:
@@ -137,14 +156,7 @@ async def receive_telegram_webhook(
         event_type=TOPIC_INBOX_MESSAGE_RECEIVED,
         org_id=org_id,
         payload={
-            "org_id": org_id,
-            "platform": "telegram",
-            "message_id": message_id,
-            "sender_platform_id": sender_platform_id,
-            "sender_name": sender_name,
-            "thread_id": chat_id,
-            "content": text,
-            "received_at": received_at,
+            **normalized_payload,
             "_trace": inject_trace_context({}),
         },
     )
@@ -201,7 +213,7 @@ async def _write_to_buffer(request: Request, org_id: str, payload: dict) -> None
             await session.execute(
                 text(
                     "INSERT INTO webhook_buffer (org_id, platform, raw_payload) "
-                    "VALUES (:org_id::uuid, 'telegram', :payload::jsonb)"
+                    "VALUES (CAST(:org_id AS uuid), 'telegram', CAST(:payload AS jsonb))"
                 ),
                 {"org_id": org_id, "payload": json.dumps(payload)},
             )

@@ -7,7 +7,8 @@ Task: refresh_expiring_tokens
 Runs every 30 minutes (registered in workers.celery.beat).
 
 Algorithm per account:
-  1. Query tenants (NO RLS — workers read all orgs) to get active org_ids.
+  1. Query connected_accounts cross-tenant (BYPASSRLS required — migration 020
+     grants this to pycore_token) to discover distinct org_ids with expiring tokens.
   2. Per org: set RLS context, query ConnectedAccount WHERE
      expires_at <= NOW() + 1h AND is_active = True, LIMIT 100.
   3. For each account: acquire Redis lock ``token:refresh:{id}`` NX EX 120s
@@ -25,6 +26,15 @@ Security rules
 • Failure counter persists across task runs (TTL=7d to auto-expire).
 • TOPIC_TOKEN_EXPIRED event is idempotent — publishing it twice is safe.
 • task_acks_late + task_reject_on_worker_lost prevent silent message loss.
+
+BYPASSRLS dependency
+────────────────────
+connected_accounts has FORCE ROW LEVEL SECURITY.  The initial cross-tenant
+org discovery query in _async_refresh() runs with no app.current_org_id set,
+so without BYPASSRLS it returns 0 rows and the sweep silently does nothing.
+Migration 020 grants BYPASSRLS to pycore_token (the production DB role for
+this worker).  The startup assertion in workers/celery/async_setup.py refuses
+to serve tasks in production when the connecting role lacks BYPASSRLS.
 """
 
 from __future__ import annotations
@@ -59,6 +69,10 @@ _LOCK_TTL_SECONDS = 120            # Redis lock TTL per account
 _MAX_FAILURES = 3                  # Deactivate after this many consecutive failures
 _FAILURE_KEY_TTL = 7 * 86400       # 7 days — failure counters auto-expire
 _BATCH_LIMIT = 100                 # Accounts per org per run
+
+# Platforms whose tokens never expire and must never enter the refresh sweep.
+# Telegram uses static bot tokens; WhatsApp uses permanent System User tokens.
+_PLATFORMS_WITHOUT_EXPIRY: frozenset[str] = frozenset({"telegram", "whatsapp"})
 
 
 def _lock_key(account_id: UUID) -> str:
@@ -114,8 +128,8 @@ async def _async_refresh() -> dict:
     summary = {"refreshed": 0, "failed": 0, "deactivated": 0, "skipped_locked": 0}
 
     try:
-        # Fetch distinct org_ids from connected_accounts that have expiring tokens
-        # (no RLS — workers read all orgs directly from connected_accounts)
+        # Cross-tenant discovery: no set_rls_context() — BYPASSRLS required.
+        # pycore_token has BYPASSRLS via migration 020 (mirrors pycore_recovery via 019).
         from services.social_api.models.account_model import ConnectedAccount  # noqa: PLC0415
 
         cutoff = datetime.now(UTC) + timedelta(hours=_REFRESH_WINDOW_HOURS)
@@ -125,6 +139,7 @@ async def _async_refresh() -> dict:
                 .where(
                     ConnectedAccount.is_active == True,  # noqa: E712
                     ConnectedAccount.expires_at <= cutoff,
+                    ConnectedAccount.platform.notin_(_PLATFORMS_WITHOUT_EXPIRY),
                 )
                 .distinct()
             )
@@ -166,6 +181,7 @@ async def _refresh_org(
                 ConnectedAccount.org_id == org_id,
                 ConnectedAccount.is_active == True,  # noqa: E712
                 ConnectedAccount.expires_at <= cutoff,
+                ConnectedAccount.platform.notin_(_PLATFORMS_WITHOUT_EXPIRY),
             )
             .limit(_BATCH_LIMIT)
         )
@@ -281,6 +297,55 @@ async def _do_refresh(
             secret_provider=secret_provider,
         )
         result = await connector.refresh_token(refresh_token_str)
+    elif platform == "facebook":
+        from shared.connectors.facebook import FacebookConnector  # noqa: PLC0415
+        connector = FacebookConnector(
+            client_id=os.environ.get("FACEBOOK_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+        result = await connector.refresh_token(current_pair)
+    elif platform == "x":
+        # XConnector.refresh_token takes the raw refresh_token string (not TokenPair)
+        try:
+            refresh_token_str = await decrypt_token(account.refresh_token_enc, secret_provider)
+        except TokenDecryptionError:
+            logger.error(
+                "token_refresh: refresh_token decrypt failed account_id=%s — marking inactive",
+                account_id,
+            )
+            await _deactivate_account(account_id, org_id, "decrypt_failed", redis, event_bus, summary)
+            return
+        from shared.connectors.x import XConnector  # noqa: PLC0415
+        connector = XConnector(
+            client_id=os.environ.get("X_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+        result = await connector.refresh_token(refresh_token_str)
+    elif platform == "linkedin":
+        # LinkedInConnector.refresh_token reads current_token_pair.refresh_token
+        try:
+            refresh_token_str = await decrypt_token(account.refresh_token_enc, secret_provider)
+        except TokenDecryptionError:
+            logger.error(
+                "token_refresh: refresh_token decrypt failed account_id=%s — marking inactive",
+                account_id,
+            )
+            await _deactivate_account(account_id, org_id, "decrypt_failed", redis, event_bus, summary)
+            return
+        current_pair = TokenPair(
+            access_token=current_pair.access_token,
+            refresh_token=refresh_token_str,
+            platform_user_id=current_pair.platform_user_id,
+            platform_username=current_pair.platform_username,
+            expires_at=current_pair.expires_at,
+            scopes=current_pair.scopes,
+        )
+        from shared.connectors.linkedin import LinkedInConnector  # noqa: PLC0415
+        connector = LinkedInConnector(
+            client_id=os.environ.get("LINKEDIN_CLIENT_ID", ""),
+            secret_provider=secret_provider,
+        )
+        result = await connector.refresh_token(current_pair)
     else:
         logger.warning(
             "token_refresh: no connector for platform=%s account_id=%s", platform, account_id
@@ -372,7 +437,7 @@ async def _deactivate_account(
                 ConnectedAccount.id == account_id,
                 ConnectedAccount.org_id == org_id,
             )
-            .values(is_active=False, status="token_expired")
+            .values(is_active=False)
         )
         await session.commit()
 
