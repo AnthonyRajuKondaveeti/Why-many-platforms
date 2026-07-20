@@ -30,21 +30,48 @@ Optional JWT claims (parsed if present)
   iat       Issued-at (not validated, used for debugging)
   jti       JWT ID (not validated, used for idempotency in webhooks)
   trace_id  Propagated to log context if present
+
+RS256 verification (RBAC-unification migration, 2026-07-20)
+─────────────────────────────────────────────────────────────
+The actual signature verification + claim decoding is delegated to the
+shared pycore_commons SDK (pycore_commons.auth.jwt.decode_token) instead of
+a hand-rolled PyJWT call — the same SDK PyZap and SMS-Hulk use, proven
+against a real RS256 keypair (wrong-key rejection, expiry, issuer/audience,
+algorithm-confusion attack) before this integration, see the SDK's test
+suite. The SDK reads its verification key via plain os.environ, not via this
+service's async SecretProvider — bridged below by fetching the key exactly
+as before (still per-call, still benefiting from SecretProvider's own
+5-minute cache, so key-rotation latency is unchanged) and writing it into
+the env var the SDK reads. This also preserves the existing
+`secret_provider` dependency-injection seam that the test suite
+(tests/shared/test_auth.py, tests/conftest.py's mock_secret_provider) relies
+on — a consumer's test key becomes the SDK's verification key for the
+duration of that call.
+
+The SDK's own `org_role` claim is canonicalized to the shared HS256 domain's
+6-role vocabulary (superadmin/admin/manager/operator/viewer/agent) — NOT
+this service's role vocabulary (owner/admin/agent/analyst). Canonicalizing
+`role` would silently corrupt it (confirmed: 'owner' has no canonical/alias/
+legacy mapping and falls back to the least-privilege default 'agent',
+silently demoting an owner). This module reads the RAW `role` claim instead,
+which survives untouched on the decoded payload via the SDK's
+`extra="allow"` model — see pycore_commons' TestRaw role-preservation test.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
-import jwt
-import jwt.exceptions
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
+from pycore_commons.auth.exceptions import AuthError, TokenExpiredError
+from pycore_commons.auth.jwt import decode_token as _sdk_decode_token
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.auth.rbac import Role
@@ -132,7 +159,7 @@ async def get_current_claims(
     Security notes:
         - The raw ``token`` string is never logged.
         - The JWT payload is never logged at INFO or WARNING level.
-        - Error timing is uniform because PyJWT always performs signature
+        - Error timing is uniform because the SDK always performs signature
           verification before checking claims — expired tokens and bad-
           signature tokens take the same time to reject.
     """
@@ -146,42 +173,42 @@ async def get_current_claims(
         )
         raise _unauthorized()
 
-    # Decode and verify in one call. PyJWT verifies signature before claims,
-    # giving uniform timing across all failure modes.
+    # Bridge the fetched key into pycore_commons' env-var-based key
+    # resolution. Only one RS256 public key is ever active for this service
+    # at a time, so this is a benign, idempotent write under concurrency —
+    # not a race condition (see module docstring).
+    os.environ["ALGORITHM"] = "RS256"
+    os.environ["SECRET_KEY"] = public_key_pem
+
     try:
-        payload: dict[str, Any] = jwt.decode(
-            token,
-            public_key_pem,
-            algorithms=["RS256"],
-            options={"require": ["exp", "org_id", "user_id", "role"]},
-        )
-    except jwt.ExpiredSignatureError:
+        payload = _sdk_decode_token(token)
+    except TokenExpiredError:
         # Logged at DEBUG — no token content in the message.
         logger.debug("JWT rejected: token expired")
         raise _unauthorized("Token expired")
-    except jwt.MissingRequiredClaimError as exc:
-        logger.debug("JWT rejected: missing required claim: %s", exc.claim)
-        raise _unauthorized()
-    except jwt.InvalidTokenError:
-        logger.debug("JWT rejected: invalid token")
+    except AuthError:
+        logger.debug("JWT rejected: invalid or incomplete token")
         raise _unauthorized()
 
-    # Map raw payload to typed claims.
+    # Map the decoded payload to typed claims. Deliberately read the RAW
+    # `role` claim (payload.role, an extra="allow" field), NOT
+    # payload.org_role — see the module docstring on why canonicalization
+    # would corrupt this service's role vocabulary.
     try:
         claims = JWTClaims(
-            org_id=UUID(payload["org_id"]),
-            user_id=UUID(payload["user_id"]),
-            role=Role(payload["role"]),
-            exp=datetime.fromtimestamp(payload["exp"], tz=UTC),
+            org_id=UUID(str(payload.org_id)),
+            user_id=UUID(str(payload.user_id)),
+            role=Role(payload.role),
+            exp=datetime.fromtimestamp(payload.exp, tz=UTC),
         )
-    except (ValueError, KeyError) as exc:
-        # UUID parse failure, unknown role value, or missing key.
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        # UUID parse failure, unknown role value, or missing claim.
         # exc.args may contain sensitive data — never log it.
         logger.debug("JWT rejected: claim mapping failed (%s)", type(exc).__name__)
         raise _unauthorized()
 
     # Propagate trace_id to logging context if present (never the full payload).
-    trace_id = payload.get("trace_id", "")
+    trace_id = getattr(payload, "trace_id", "") or ""
     if trace_id:
         logger.debug(
             "JWT validated: user_id=%s org_id=%s role=%s trace_id=%s",

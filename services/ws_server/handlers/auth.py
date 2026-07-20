@@ -16,36 +16,38 @@ NAMESPACE = "/inbox"
 async def _validate_token(token: str) -> JWTClaims:
     """Validate a raw JWT string and return JWTClaims.
 
-    Replicates the logic of the FastAPI get_current_claims dependency but
-    works outside FastAPI's Depends() machinery so it can be called from
-    Socket.IO event handlers.
+    Delegates to the same pycore_commons SDK decode used by the FastAPI
+    get_current_claims dependency (shared/auth/middleware.py) — this was
+    previously an independent, hand-rolled copy of that logic (see that
+    module's docstring for why: Socket.IO's connect handler runs outside
+    FastAPI's Depends() machinery). Same RS256 key bridge, same
+    raw-`role`-claim handling (not the SDK's canonicalized org_role) —
+    see shared/auth/middleware.py's docstring for the full rationale.
 
     Raises:
         Exception: On any validation failure (expired, bad signature, etc.).
     """
+    import os
     from datetime import UTC, datetime
     from uuid import UUID
 
-    import jwt as pyjwt
-    import jwt.exceptions
+    from pycore_commons.auth.jwt import decode_token as _sdk_decode_token
 
     from shared.auth.rbac import Role
 
     secret_provider = get_secret_provider()
     public_key_pem = await secret_provider.get("JWT_PUBLIC_KEY")
 
-    payload: dict = pyjwt.decode(
-        token,
-        public_key_pem,
-        algorithms=["RS256"],
-        options={"require": ["exp", "org_id", "user_id", "role"]},
-    )
+    os.environ["ALGORITHM"] = "RS256"
+    os.environ["SECRET_KEY"] = public_key_pem
+
+    payload = _sdk_decode_token(token)  # raises AuthError subclasses on failure
 
     claims = JWTClaims(
-        org_id=UUID(payload["org_id"]),
-        user_id=UUID(payload["user_id"]),
-        role=Role(payload["role"]),
-        exp=datetime.fromtimestamp(payload["exp"], tz=UTC),
+        org_id=UUID(str(payload.org_id)),
+        user_id=UUID(str(payload.user_id)),
+        role=Role(payload.role),
+        exp=datetime.fromtimestamp(payload.exp, tz=UTC),
     )
     return claims
 

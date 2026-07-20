@@ -8,12 +8,21 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libpq-dev \
+    git \
+    openssh-client \
   && rm -rf /var/lib/apt/lists/*
+
+# requirements.txt now includes a private-repo VCS dependency
+# (pycore-commons, subdirectory=commons) — pip needs SSH access to clone
+# it. --mount=type=ssh forwards the host's ssh-agent into this RUN step
+# only (never baked into the image); requires `ssh: [default]` on this
+# service's build: block in docker-compose and a loaded host ssh-agent.
+RUN mkdir -p -m 0700 /root/.ssh && ssh-keyscan github.com >> /root/.ssh/known_hosts
 
 # Single lockfile for the whole monorepo — cache busts only when deps change
 COPY pyproject.toml requirements.txt ./
-RUN pip install --upgrade pip \
-  && pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+RUN pip install --upgrade pip
+RUN --mount=type=ssh pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
 
 # ── Stage 2: production ───────────────────────────────────────────────────────
 FROM python:3.12-slim AS production

@@ -37,8 +37,92 @@ def sample_claims(sample_org_id: str) -> MagicMock:
     claims = MagicMock()
     claims.org_id = UUID(sample_org_id)
     claims.user_id = uuid4()
-    claims.role = Role.agent
+    claims.role = Role.AGENT
     return claims
+
+
+# ---------------------------------------------------------------------------
+# 0. test_validate_token_end_to_end_with_real_rs256_jwt
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_validate_token_end_to_end_with_real_rs256_jwt(
+    make_jwt, make_org_id, make_user_id, mock_secret_provider
+) -> None:
+    """
+    _validate_token() now delegates to pycore_commons.auth.jwt.decode_token
+    (RBAC-unification migration) instead of a hand-rolled PyJWT call. Every
+    other test in this file mocks _validate_token() away entirely, so none
+    of them actually exercise the new SDK integration end-to-end. This test
+    uses the real conftest fixtures (a genuine signed RS256 JWT + a
+    SecretProvider serving the matching public key) to prove the full path:
+    real signature verification, real claim extraction, and specifically
+    that the RAW `role` claim is used (not the SDK's canonicalized
+    org_role, which would corrupt this service's owner/admin/agent/analyst
+    vocabulary — see shared/auth/middleware.py's docstring).
+    """
+    from services.ws_server.handlers.auth import _validate_token
+
+    org_id = make_org_id("acme")
+    user_id = make_user_id("alice")
+    token = make_jwt(org_id=org_id, user_id=user_id, role="owner")
+
+    with patch(
+        "services.ws_server.handlers.auth.get_secret_provider",
+        return_value=mock_secret_provider,
+    ):
+        claims = await _validate_token(token)
+
+    from shared.auth.rbac import Role
+
+    assert claims.org_id == org_id
+    assert claims.user_id == user_id
+    assert claims.role == Role.OWNER
+
+
+@pytest.mark.asyncio
+async def test_validate_token_rejects_wrong_signature(
+    make_jwt, make_org_id, make_user_id, mock_secret_provider
+) -> None:
+    """A token signed with a key OTHER than the one the SecretProvider
+    serves must be rejected — proves the SDK integration still verifies
+    the signature, not just parses the payload."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from services.ws_server.handlers.auth import _validate_token
+
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_pem = other_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+
+    import time as _time
+
+    import jwt as pyjwt
+
+    now = int(_time.time())
+    bad_token = pyjwt.encode(
+        {
+            "org_id": str(make_org_id("acme")),
+            "user_id": str(make_user_id("alice")),
+            "role": "owner",
+            "iat": now,
+            "exp": now + 3600,
+        },
+        other_pem,
+        algorithm="RS256",
+    )
+
+    with patch(
+        "services.ws_server.handlers.auth.get_secret_provider",
+        return_value=mock_secret_provider,
+    ):
+        with pytest.raises(Exception):
+            await _validate_token(bad_token)
 
 
 # ---------------------------------------------------------------------------

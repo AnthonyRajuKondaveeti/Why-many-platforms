@@ -47,6 +47,14 @@ dependencies = [
   # Auth / crypto
   "PyJWT>=2.9,<3.0",
   "cryptography>=43.0,<50.0",
+  # Shared RBAC-unification SDK (RS256 verified against a real keypair,
+  # wrong-key/expiry/issuer/audience/algorithm-confusion — see the SDK's
+  # own test suite in chatbotPython-backend/commons). pip-compile cannot
+  # generate a hash for this VCS ref without live SSH access to the
+  # private repo — run `pip-compile --generate-hashes` for both
+  # requirements*.txt after this line is added, from a machine with that
+  # access (not this sandbox).
+  "pycore-commons @ git+ssh://git@github.com/Vishalfly/chatbotPython-backend.git@feature/QR-leads#subdirectory=commons",
 
   # AI
   "openai>=1.40,<2.0",
