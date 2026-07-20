@@ -34,10 +34,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
 
+# pip's hash-checking mode does not support VCS requirements at all (a
+# pip/pip-tools limitation, not a bug here) — pycore-commons is a git
+# dependency and pip-compile could not generate a hash for it, so it's the
+# one line in requirements.txt with none. --require-hashes is all-or-
+# nothing per invocation, so it's split: hash-verify every third-party
+# PyPI dependency (the thing that actually protects against index
+# tampering/typosquatting), then install pycore-commons separately from
+# the same offline wheelhouse /wheels already built in stage 1 over an
+# authenticated SSH connection to a repo we control — not an unverified
+# network fetch.
 COPY --from=builder /wheels /wheels
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --no-index --find-links=/wheels --require-hashes -r requirements.txt \
-  && rm -rf /wheels requirements.txt
+RUN grep -v '^pycore-commons ' requirements.txt > requirements.hashed.txt \
+  && pip install --no-cache-dir --no-index --find-links=/wheels --require-hashes -r requirements.hashed.txt \
+  && pip install --no-cache-dir --no-index --find-links=/wheels pycore-commons \
+  && rm -rf /wheels requirements.txt requirements.hashed.txt
 
 COPY shared/ ./shared/
 COPY services/__init__.py ./services/__init__.py

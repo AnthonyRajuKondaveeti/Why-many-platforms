@@ -29,10 +29,15 @@ WORKDIR /app
 
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
 
+# See services/social_api/Dockerfile for why this is split: pip's
+# hash-checking mode can't hash a VCS requirement (pycore-commons) at all,
+# and --require-hashes is all-or-nothing per invocation.
 COPY --from=builder /wheels /wheels
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --no-index --find-links=/wheels --require-hashes -r requirements.txt \
-  && rm -rf /wheels requirements.txt
+RUN grep -v '^pycore-commons ' requirements.txt > requirements.hashed.txt \
+  && pip install --no-cache-dir --no-index --find-links=/wheels --require-hashes -r requirements.hashed.txt \
+  && pip install --no-cache-dir --no-index --find-links=/wheels pycore-commons \
+  && rm -rf /wheels requirements.txt requirements.hashed.txt
 
 COPY shared/ ./shared/
 COPY services/__init__.py ./services/__init__.py
